@@ -45,7 +45,7 @@ __device__ __forceinline__ void dot8(float (&c)[4], const unsigned (&a)[4], unsi
 
 // Each warp observes a different recent query. Stage a page's real keys once for all of
 // them. Subsequent refreshes use only the two bounds still in memory.
-template <bool Boxes>
+template <bool Boxes, bool Dual = false>
 __device__ void probe_page(SegKv kv, int pages, int qrows, float* scores, __half* sm, int page, int h, int sample, int lane) {
     constexpr int ld = HD + 8;
     const int g = lane >> 2, t = lane & 3;
@@ -57,7 +57,7 @@ __device__ void probe_page(SegKv kv, int pages, int qrows, float* scores, __half
         }
         __syncthreads();
     }
-    const int samples = min(qrows, kHkvProbeSamples);
+    const int samples = min(qrows, Dual ? kHkvProbeSamples / 2 : kHkvProbeSamples);
     if (sample >= samples) return;
     const int row = ((sample + 1) * qrows - 1) / samples;
     const float* q = kv.probes + (row * kMaxHeads + 16 * h) * HD;
@@ -65,13 +65,19 @@ __device__ void probe_page(SegKv kv, int pages, int qrows, float* scores, __half
     if constexpr (Boxes) {
         const auto* b = static_cast<const __half*>(kv.boxes) + (page * KV + h) * 2 * HD;
         const int head = lane / 2;
-        float s = 0.f;
+        float s = 0.f, center = 0.f;
         for (int d = lane % 2; d < HD; d += 2) {
             const float x = q[head * HD + d];
             s += x * __half2float(b[d + (x >= 0.f ? HD : 0)]);
+            if constexpr (Dual)
+                center += x * (.5f * (__half2float(b[d]) + __half2float(b[HD + d])));
         }
         s += __shfl_xor_sync(0xffffffffu, s, 1);
         if (!(lane & 1)) dest[head] = s;
+        if constexpr (Dual) {
+            center += __shfl_xor_sync(0xffffffffu, center, 1);
+            if (!(lane & 1)) dest[samples * pages * kMaxHeads + head] = center;
+        }
     } else {
         unsigned qf[HD / 16][4];
 #pragma unroll
@@ -103,11 +109,11 @@ __device__ void probe_page(SegKv kv, int pages, int qrows, float* scores, __half
     }
 }
 
-template <bool Boxes>
+template <bool Boxes, bool Dual = false>
 __global__ void probe_kernel(SegKv kv, int pages, int qrows, float* scores) {
     extern __shared__ __align__(16) unsigned char storage[];
-    probe_page<Boxes>(kv, pages, qrows, scores, reinterpret_cast<__half*>(storage), blockIdx.x, blockIdx.y,
-                      threadIdx.x / 32, threadIdx.x & 31);
+    probe_page<Boxes, Dual>(kv, pages, qrows, scores, reinterpret_cast<__half*>(storage), blockIdx.x, blockIdx.y,
+                            threadIdx.x / 32, threadIdx.x & 31);
 }
 }  // namespace
 
@@ -129,6 +135,15 @@ void hkv_probe(SegKv kv, int pages, int probe_rows, bool boxes, float* scores, v
     else
         probe_kernel<false><<<grid, 32 * kHkvProbeSamples, kHkvPage * (HD + 8) * 2, (cudaStream_t) stream>>>(kv, pages, probe_rows, scores);
     check("hkv_probe");
+}
+
+void hkv_dual_probe(SegKv kv, int pages, int probe_rows, float* scores, void* stream) {
+    if (!kv.probes || !scores || !kv.boxes || pages < 1 || pages > kv.cap / kHkvPage ||
+        probe_rows < 1 || probe_rows > kHkvProbeRows)
+        throw std::invalid_argument("museglimmer hkv: invalid dual observation shape");
+    const int threads = 32 * min(probe_rows, kHkvProbeSamples / 2);
+    probe_kernel<true, true><<<dim3((unsigned) pages, KV), threads, 0, (cudaStream_t) stream>>>(kv, pages, probe_rows, scores);
+    check("hkv_dual_probe");
 }
 
 }  // namespace basalt::models::museglimmer

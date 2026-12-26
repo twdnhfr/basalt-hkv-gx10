@@ -86,10 +86,86 @@ void probes(mg::SegKv c, float* scores, const std::vector<float>& queries, const
         std::printf("probe %s max_abs %.7g max_rel %.7g\n", boxes ? "bounds" : "full", max_abs, max_rel);
         check(max_abs < 1.e-4, "probe disagrees with CPU");
     }
+    for (int rows : {1, 3, 8, 29, NQ}) {
+        const int count = std::min(rows, samples / 2);
+        const int plane = count * pages * 32;
+        std::vector<float> result(plane * 2), solo(plane * 2);
+        mg::hkv_dual_probe(c, pages, rows, scores, nullptr);
+        ck(cudaMemcpy(result.data(), scores, result.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double worst = 0, relative = 0;
+        for (int q = 0; q < count; ++q) {
+            const int r = ((q + 1) * rows - 1) / count;
+            auto one = c;
+            one.probes += r * 32 * HD;
+            mg::hkv_dual_probe(one, pages, 1, scores, nullptr);
+            ck(cudaMemcpy(solo.data(), scores, 2 * pages * 32 * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int channel = 0; channel < 2; ++channel)
+                check(!std::memcmp(solo.data() + channel * pages * 32, result.data() + channel * plane + q * pages * 32,
+                                   pages * 32 * sizeof(float)), "a dual score depends on the window width");
+            mg::hkv_probe(one, pages, 1, true, scores, nullptr);
+            ck(cudaMemcpy(solo.data(), scores, pages * 32 * sizeof(float), cudaMemcpyDeviceToHost));
+            check(!std::memcmp(solo.data(), result.data() + q * pages * 32, pages * 32 * sizeof(float)),
+                  "the dual probe changed the original upper scores");
+            for (int p = 0; p < pages; ++p) {
+                const int h = (p * 11 + q * 5) % 32;
+                double ref = 0;
+                for (int d = 0; d < HD; ++d) {
+                    float lo = INFINITY, hi = -INFINITY;
+                    for (int i = 0; i < page; ++i) {
+                        const auto* key = reinterpret_cast<const __half*>(gold.data() + (p * page + i) * stride);
+                        const float x = __half2float(key[(h / 16) * HD + d]);
+                        lo = std::min(lo, x);
+                        hi = std::max(hi, x);
+                    }
+                    ref += (double) queries[(r * 32 + h) * HD + d] * ((double) lo + hi) * .5;
+                }
+                const double delta = std::fabs(result[plane + (q * pages + p) * 32 + h] - ref);
+                check(std::isfinite(delta), "nonfinite midpoint");
+                worst = std::max(worst, delta);
+                relative = std::max(relative, delta / std::max(1.e-6, std::fabs(ref)));
+            }
+        }
+        std::printf("dual midpoint rows=%d max_abs %.7g max_rel %.7g\n", rows, worst, relative);
+        check(worst < 1.e-5, "midpoint disagrees with CPU");
+    }
+}
+
+// Logical traffic counts the unique input and output buffers once per
+// launch. Both measurements use exactly the same eight query vectors.
+void profile(mg::SegKv c) {
+    constexpr int pages = 16384, rows = samples / 2, reps = 50;
+    constexpr size_t plane = (size_t) pages * rows * 32 * sizeof(float);
+    const size_t index = mg::hkv_box_bytes(pages * page, 2, HD);
+    Buffer boxes(index), out(plane * 2);
+    ck(cudaMemset(boxes.p, 0x37, index));
+    c.boxes = boxes.p;
+    c.cap = pages * page;
+    cudaEvent_t start, end;
+    ck(cudaEventCreate(&start));
+    ck(cudaEventCreate(&end));
+    for (bool dual : {false, true, true, false}) {
+        const auto run = [&] {
+            if (dual) mg::hkv_dual_probe(c, pages, rows, (float*) out.p, nullptr);
+            else mg::hkv_probe(c, pages, rows, true, (float*) out.p, nullptr);
+        };
+        for (int i = 0; i < 10; ++i) run();
+        ck(cudaEventRecord(start));
+        for (int i = 0; i < reps; ++i) run();
+        ck(cudaEventRecord(end));
+        ck(cudaEventSynchronize(end));
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, end));
+        const double us = ms * 1.e3 / reps;
+        const size_t bytes = index + rows * 32 * HD * sizeof(float) + plane * (dual ? 2 : 1);
+        std::printf("probe %s pages=%d rows=%d bytes=%zu %.2f us %.2f GB/s\n", dual ? "dual" : "bounds",
+                    pages, rows, bytes, us, bytes / (us * 1000.));
+    }
+    ck(cudaEventDestroy(start));
+    ck(cudaEventDestroy(end));
 }
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     const int fd = basalt::platform::open_scratch_unbuffered();
@@ -107,8 +183,8 @@ int main() try {
     }
     std::vector<float> q(mg::kHkvProbeFloats);
     for (float& x : q) x = 0.4f * uniform(rng);
-    Buffer pool(gold.size()), query(q.size() * 4), scores(samples * 32 * (N / page) * 4);
-    const auto box_bytes = mg::hkv_box_bytes(N, 2, HD);
+    Buffer pool(gold.size()), query(q.size() * 4), scores(samples * 32 * ((N + T) / page) * 4);
+    const auto box_bytes = mg::hkv_box_bytes(N + T, 2, HD);
     Buffer boxes(2 * box_bytes);
     ck(cudaMemcpy(pool.p, gold.data(), gold.size(), cudaMemcpyHostToDevice));
     ck(cudaMemcpy(query.p, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
@@ -122,6 +198,7 @@ int main() try {
     archive.observed = NQ;
     archive.observed_at = N;
     probes(layers.front(), archive.scores, q, gold);
+    if (argc == 2 && !std::strcmp(argv[1], "--bench")) profile(layers.front());
     archive.pack(layers, N, nullptr);
     check(archive.written == (uint64_t) archive.cold * stride && archive.read == (uint64_t) mg::Archive::retained * stride,
           "unexpected direct-I/O size");
@@ -142,6 +219,67 @@ int main() try {
     ck(cudaMemcpy(copy.data(), pool.p, copy.size(), cudaMemcpyDeviceToHost));
     check(copy == gold, "restore changed the archive or continuation");
     check(!archive.shift() && archive.fd < 0, "archive not closed");
+    archive.streaming = true;
+    Buffer scratch((N + T) * 1024);
+    auto apply = [&](int start, int end, int n) {
+        archive.sweep(layers, start, end, scratch.p, n, {}, nullptr, [&](int l, mg::SegKv dense) {
+            const auto* ref = gold.data() + (l / 2) * 1024;
+            std::vector<uint8_t> prefix(start * 1024);
+            ck(cudaMemcpy(prefix.data(), dense.k, prefix.size(), cudaMemcpyDeviceToHost));
+            for (int j = 0; j < start; ++j)
+                check(!std::memcmp(prefix.data() + j * 1024, ref + j * stride, 1024), "wrong streamed layer prefix");
+            ck(cudaMemcpy2D(static_cast<uint8_t*>(dense.k) + start * 1024, 1024, ref + start * stride, stride,
+                            1024, end - start, cudaMemcpyHostToDevice));
+        });
+    };
+    apply(N, N + 2048, 0);
+    apply(N + 2048, N + T, NQ);
+    verify(gold, pool.p, archive, N + T);
+    const int shallow = (int) archive.cold + 143;
+    const auto old_cut = archive.cold;
+    const auto earlier = archive.read;
+    archive.rewind(layers, shallow, nullptr);
+    check(shallow - archive.cold >= mg::kHkvRecent, "shallow rewind lost its recent prefix");
+    check(archive.read - earlier == (uint64_t) (old_cut - archive.cold) * stride, "reloaded live cells");
+    archive.begin_turn(layers, {}, nullptr);
+    archive.finish_turn(layers, shallow, nullptr);
+    verify(gold, pool.p, archive, shallow);
+    apply(shallow, N + T, NQ);
+    const auto written = archive.written;
+    const auto before = archive.read;
+    archive.rewind(layers, 65536, nullptr);
+    check(archive.read - before == mg::kHkvRecent * stride, "a rewind read more than its suffix");
+    archive.begin_turn(layers, {}, nullptr);
+    check(archive.pending && archive.skip() == mg::Archive::overlay * page, "old overlay visible");
+    // A small number of repeated phrases fit a refresh. Common boilerplate
+    // needs more evidence, including when a phrase crosses a page boundary.
+    std::vector<int32_t> history(65536, 0);
+    const int32_t key[] = {7, 8, 9, 10, 11, 12};
+    std::copy_n(key, 6, history.begin() + page - 2);
+    std::copy_n(key, 3, history.begin() + page * 2);
+    check(archive.first_anchor(history, key, 6) == 3, "a small candidate set was delayed");
+    for (int i = 3; i <= 8; ++i) std::copy_n(key, 3, history.begin() + page * i);
+    check(archive.first_anchor(history, key, 6) == 4, "shared prefix triggered a premature read");
+    check(archive.first_anchor(history, key, 2) == 2, "short question overrun");
+    std::vector<int32_t> late(39, 1111);
+    late.insert(late.end(), key, key + 6);
+    check(archive.first_anchor(history, late.data(), (int) late.size()) == 43, "lost a phrase after the first window");
+    const auto anchors_read = archive.read;
+    archive.observed = NQ;
+    archive.finish_turn(layers, 65536, nullptr);
+    verify(gold, pool.p, archive, 65536);
+    check(archive.read - anchors_read == (uint64_t) mg::Archive::overlay * page * stride, "wrong overlay read size");
+    const auto same_read = archive.read;
+    archive.begin_turn(layers, {}, nullptr);
+    archive.observed = NQ;
+    archive.finish_turn(layers, 65536, nullptr);
+    check(archive.read == same_read && archive.written == written, "an identical question caused archive I/O");
+    archive.refresh(layers, 65536, nullptr);
+    verify(gold, pool.p, archive, 65536);
+    apply(65536, N + T, NQ);
+    archive.expand(layers, N + T, nullptr);
+    ck(cudaMemcpy(copy.data(), pool.p, copy.size(), cudaMemcpyDeviceToHost));
+    check(copy == gold, "extending the rewound prefix changed its cells");
     std::puts("ok archive cells, page-in, new tail, refresh and byte-exact restore");
     return 0;
 } catch (const std::exception& e) {

@@ -48,11 +48,13 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-// Hkv has an FP16 archive. Only its global layers' decode reader uses the page index.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Hkv = 4, HkvDisk = 5 };
-constexpr bool indexed_kv(KvType t) { return t == KvType::Hkv || t == KvType::HkvDisk; }
+// The HKV readers use FP16 cells and index only global layers.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Hkv = 4, HkvDisk = 5, HkvStream = 6 };
+constexpr bool disk_kv(KvType t) { return t == KvType::HkvDisk || t == KvType::HkvStream; }
+constexpr bool indexed_kv(KvType t) { return t == KvType::Hkv || disk_kv(t); }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
+    if (t == KvType::HkvStream) return "hkv-stream";
     if (t == KvType::HkvDisk) return "hkv-nvme";
     return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : t == KvType::Hkv ? "hkv" : "fp16";
 }
@@ -63,7 +65,9 @@ constexpr KvType layer_kv(KvType t, bool window) { return indexed_kv(t) || (t ==
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 || t == KvType::Hkv || t == KvType::HkvDisk ? 2 : 1; }
+constexpr int kv_elem_bytes(KvType t) {
+    return t == KvType::F16 || t == KvType::Hkv || t == KvType::HkvDisk || t == KvType::HkvStream ? 2 : 1;
+}
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
@@ -93,6 +97,7 @@ struct SegKv {
 };
 
 constexpr int kHkvPage = 64;
+constexpr int kHkvCellBytes = 2 * 2 * kHeadDim * sizeof(uint16_t);  // two heads, FP16 K and V
 constexpr int kHkvKeep = 512;
 constexpr int kHkvRecent = 4096;
 constexpr int kHkvSink = 256;
@@ -107,6 +112,9 @@ constexpr size_t hkv_box_bytes(int64_t context, int n_kv, int hd) {
 void hkv_index(SegKv kv, int first_page, int pages, void* stream);
 /// One maximum per [sample][page][query head], from raw keys or their boxes.
 void hkv_probe(SegKv kv, int pages, int probe_rows, bool boxes, float* scores, void* stream);
+/// Per-page upper bound and midpoint score for the same causal observations. Two planes,
+/// each [min(probe_rows, kHkvProbeSamples/2), pages, kMaxHeads], fit the ordinary probe buffer.
+void hkv_dual_probe(SegKv kv, int pages, int probe_rows, float* scores, void* stream);
 /// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)

@@ -4,13 +4,23 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace basalt::models::museglimmer {
 
 struct Archive {
     static constexpr int retained = kHkvKeep * kHkvPage;
+    // At a turn boundary the mutable slots are outside the prompt's visible range.
+    // The remaining slots depend only on the sealed prefix. The new question selects
+    // the mutable slots using only rows already committed.
+    static constexpr int overlay = kHkvKeep / 4;
     bool ram = false;
+    bool streaming = false;
+    bool reusable = false;  // a decode or checkpoint marked the end of the original read
+    bool pending = false;
+    int64_t anchored_at = 0;
+    int64_t question_at = 0;
     int fd = -1;
     int64_t cold = 0;
     uint64_t layer_bytes = 0;    // sparse extent reserved per layer, only archived pages consume disk space
@@ -26,13 +36,32 @@ struct Archive {
     ~Archive();
     int64_t shift() const { return cold ? cold - retained : 0; }
     int64_t disk_shift() const { return ram ? 0 : shift(); }
+    int skip() const { return pending ? overlay * kHkvPage : 0; }
+    int64_t input_shift() const { return disk_shift() + skip(); }
+    SegKv visible(SegKv c) const {
+        if (pending && c.probes) {
+            c.k = static_cast<uint8_t*>(c.k) + skip() * c.cs;
+            c.v = static_cast<uint8_t*>(c.v) + skip() * c.vcs;
+        }
+        return c;
+    }
     void reset();
     // Complete the file before replacing a single cell. Failure after that point invalidates
     // the slot until a fresh prompt from zero.
-    void pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, const std::vector<int32_t>& history = {});
+    void pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, const std::vector<int32_t>& history = {},
+              bool seal_only = false);
     void roll(const std::vector<SegKv>& layers, int64_t pos, void* stream);
     void refresh(const std::vector<SegKv>& layers, int64_t pos, void* stream);
     void expand(const std::vector<SegKv>& layers, int64_t pos, void* stream);
+    // Stream the prefix one global layer at a time through the caller's contiguous
+    // [end][K,V] staging buffer. Run all rows of that layer before releasing it.
+    void sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end, void* scratch, int samples,
+               const std::vector<int32_t>& history, void* stream, const std::function<void(int, SegKv)>& forward);
+    void rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream);
+    SegKv snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* scratch, void* stream) const;
+    void begin_turn(const std::vector<SegKv>& layers, const std::vector<int32_t>& history, void* stream);
+    int first_anchor(const std::vector<int32_t>& history, const int32_t* tokens, int rows) const;
+    void finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* stream, const std::vector<int32_t>& history = {});
 };
 
 }  // namespace basalt::models::museglimmer
