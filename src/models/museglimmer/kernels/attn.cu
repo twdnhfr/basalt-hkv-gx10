@@ -196,7 +196,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     constexpr int hd = kHeadDim;
     const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head, d = threadIdx.x, lane = d & 31;
     if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
+    const auto* view = a.kv.c[bk::seg_of(a.kv.at, r)].view;
+    const Split sp = split_of(a.pos[r] - (view ? view[0] : 0), sh.window);
     const size_t at = ((size_t) r * sh.n_head + head) * kMaxChunks;
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
@@ -241,10 +242,11 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const int cb = t.cell_bytes[blockIdx.x];
     const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
     const int n4 = cb / 4;
+    const int64_t w0 = t.w0 - (c.probes ? t.archive_shift : 0);
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((t.w0 + k) % c.cap) * stride);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((w0 + t.path[k]) % c.cap) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((w0 + k) % c.cap) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }

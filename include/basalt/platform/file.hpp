@@ -127,6 +127,9 @@ int open_write_utf8(const std::string& path);
 /// platform gives no such descriptor, and the caller writes through `open_write_utf8` instead.
 int open_write_unbuffered(const std::string& path);
 
+/// Private, anonymous read/write scratch file in temp_dir(), direct I/O. -1 if unavailable.
+int open_scratch_unbuffered();
+
 /// Writes exactly `n` bytes at `off`, looping over short writes. False when a write fails.
 bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off);
 

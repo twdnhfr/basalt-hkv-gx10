@@ -1,13 +1,14 @@
 # src/models/museglimmer/museglimmer.cmake - the Muse Glimmer model: its kernels, its library and its tests.
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
-  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu)
+  src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
+  src/models/museglimmer/kernels/hkv.cu)
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
-  src/models/museglimmer/batch_draft.cpp)
+  src/models/museglimmer/batch_draft.cpp src/models/museglimmer/archive.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
@@ -50,6 +51,21 @@ if(BUILD_TESTING)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
+  add_executable(museglimmer_hkv_parity tests/models/museglimmer/hkv_parity.cpp)
+  target_link_libraries(museglimmer_hkv_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME museglimmer_hkv_parity COMMAND museglimmer_hkv_parity)
+  set_tests_properties(museglimmer_hkv_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(museglimmer_hkv_archive_test tests/models/museglimmer/hkv_archive_test.cpp)
+  target_include_directories(museglimmer_hkv_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_hkv_archive_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME museglimmer_hkv_archive COMMAND museglimmer_hkv_archive_test)
+  set_tests_properties(museglimmer_hkv_archive PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(museglimmer_hkv_session_test tests/models/museglimmer/hkv_session_test.cpp)
+  target_include_directories(museglimmer_hkv_session_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_hkv_session_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME museglimmer_hkv_session COMMAND museglimmer_hkv_session_test)
+  basalt_gpu_test(NAME museglimmer_hkv_batch COMMAND museglimmer_hkv_session_test --batch)
+  set_tests_properties(museglimmer_hkv_session museglimmer_hkv_batch PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})

@@ -216,6 +216,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
+        if (auto* q = p.kv.c[0].probes; q && pos0 + rows >= kHkvArchiveMin) {
+            const int count = std::min(rows, kHkvProbeRows);
+            cudaMemcpyAsync(q, qp_ + (rows - count) * qd, count * qd * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        }
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;

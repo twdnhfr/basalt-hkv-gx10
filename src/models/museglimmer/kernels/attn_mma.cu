@@ -118,7 +118,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 // either way. A one-row block (RG 1) over an E4M3 or int8 cache stages its raw rows a tile ahead and converts
 // each key and value as its fragment reads it, the conversion of the tiles' (so the same fp16 values reach the tensor
 // cores): a third of the shared memory, so an SM holds a few times the blocks.
-template <int RG, int KF, int kKeys = kDecKeys>
+template <int RG, int KF, bool Mapped, int kKeys = kDecKeys>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     using R = RawLayout<RG, KF, kKeys>;
@@ -135,9 +135,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    // A group of warps stages one segment. A batch or a tree uses one warp per row.
+    const SegKv cache = a.kv.c[bk::seg_of(a.kv.at, r0)];
+    const int shift = Mapped ? cache.view[0] : 0;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
-        const Split sp = split_of(a.pos[r0 + j], W);
+        const Split sp = split_of(a.pos[r0 + j] - shift, W);
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
         kmin = min(kmin, lo), kmax = max(kmax, hi);
@@ -147,7 +150,6 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int r = r0 + rg < rows ? r0 + rg : r0;
     const bool wact = r0 + rg < rows && whi >= 0;   // this warp's row has this chunk
     const int wt0 = wlo / kKeys, wt1 = whi / kKeys;   // and these tiles of it
-    const SegKv cache = a.kv.c[a.kv.at.n > 0 ? bk::seg_of(a.kv.at, r) : 0];
     // this thread's rows g and g + 8 of the group: (query head, row) and their keys [rlo, rhi]; a padding row reads a
     // real one and is not stored
     int rlo[2], rhi[2], rrow[2], rhead[2];
@@ -178,7 +180,16 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
 
     constexpr bool kDirect = KF == (int) KvType::F16;
     const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
+    const auto cell_of = [&](int key) {
+        if constexpr (Mapped) {
+            // The archive remains at its absolute positions. Map only the compact view,
+            // then translate a fresh tree key to the cell that holds its ancestor.
+            if (shift && key < kHkvPage * kHkvKeep)
+                return (int64_t) (cache.view[1 + key / kHkvPage] * kHkvPage + key % kHkvPage);
+            return tree_cell(tt, key + shift);
+        }
+        return tree_cell(tt, key) % cache.cap;
+    };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
@@ -416,10 +427,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
-template <int RG, int KF>
+template <int RG, int KF, bool Mapped = false>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
-    const auto kernel = attn_mma_kernel<RG, KF>;
+    const auto kernel = attn_mma_kernel<RG, KF, Mapped>;
     const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
@@ -450,7 +461,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (rg > 1) launch<kDecRows>(a, rows, grid, st);
+    if (d.kv.c[0].view && keys >= kHkvArchiveMin) {
+        if (rg > 1) launch_kf<kDecRows, (int) KvType::F16, true>(a, rows, grid, st);
+        else launch_kf<1, (int) KvType::F16, true>(a, rows, grid, st);
+    } else if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
     check("attn_chunks");
 }

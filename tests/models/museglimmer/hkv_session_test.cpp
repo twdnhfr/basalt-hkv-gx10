@@ -1,0 +1,149 @@
+// Real Muse session, synthetic prompt. The model's global cells must survive compression,
+// a shifted continuation, a second prompt and a slot reset without retaining old pages.
+#include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/archive.hpp"
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/platform/file.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+using namespace basalt;
+namespace {
+
+void check(bool value, const char* text) {
+    if (!value) throw std::runtime_error(text);
+}
+void need(const model::Result& result) {
+    if (!result.ok()) throw std::runtime_error(result.message);
+}
+void prefill(model::ModelSession& session, int64_t pos, int count) {
+    std::vector<int32_t> input(count);
+    for (int i = 0; i < count; ++i) input[i] = 1000 + (int32_t) (((i + pos) * 7919) % 100000);
+    model::PrefillRequest req;
+    req.tokens = input.data();
+    req.n_tokens = req.total_tokens = count;
+    req.pos = pos;
+    need(session.prefill_chunk(req));
+}
+int step(model::ModelSession& session, int pos, int32_t tok) {
+    int32_t next = -1;
+    model::DecodeRequest d;
+    d.tokens = &tok;
+    d.next_token = &next;
+    d.pos = pos;
+    d.n_tokens = 1;
+    need(session.decode_window(d));
+    check(next >= 0, "missing next token");
+    return next;
+}
+
+// Two different prefixes and their solo controls. Cross a refresh boundary so the page
+// selection must see each slot's own observations, even on a captured batch replay.
+void batch_test(const char* pack) {
+    auto adapter = models::museglimmer::make_adapter();
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = 73728;
+    req.kv = "hkv";
+    req.sessions = 4;
+    req.spec = 0;
+    req.draft = false;
+    model::Started engine;
+    need(adapter->start(req, engine));
+    check(engine.sessions.size() == 4, "expected four RAM slots");
+    const int length[] = {65807, 70031};
+    model::ModelSession* slots[4];
+    for (int i = 0; i < 4; ++i) {
+        slots[i] = engine.sessions[i].get();
+        need(slots[i]->prepare());
+        prefill(*slots[i], 0, length[i % 2]);
+    }
+    const int vocab = (int) engine.model->desc().n_vocab;
+    std::vector<float> solo(vocab), batch(vocab);
+    for (int start = 0; start <= 144; start += 8) {
+        model::DecodeRequest requests[4];
+        int32_t tokens[2][8], next[4] = {};
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 8; ++j) tokens[i][j] = 1000 + (i + 1) * 317 + (start + j) * 23;
+        for (int i = 0; i < 4; ++i) {
+            auto& d = requests[i];
+            d.tokens = tokens[i % 2];
+            d.pos = length[i % 2] + start;
+            d.n_tokens = 8;
+            d.next_token = &next[i];
+        }
+        need(slots[0]->decode_batch(slots, requests, 2));
+        for (int i = 0; i < 2; ++i) {
+            need(slots[i + 2]->decode_window(requests[i + 2]));
+            check(next[i] == next[i + 2], "a batch pick differs from its solo control");
+            need(slots[i]->copy_logits(0, batch.data()));
+            need(slots[i + 2]->copy_logits(0, solo.data()));
+            check(batch == solo, "a batch changed its slot's logits");
+        }
+    }
+    std::puts("ok two concurrent contexts vs solo controls before and after refresh");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) try {
+    int devices = 0;
+    const bool batch = argc > 1 && std::strcmp(argv[1], "--batch") == 0;
+    const char* pack = argc > 1 && !batch ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
+    if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    if (batch) {
+        batch_test(pack);
+        return 0;
+    }
+    int fd = platform::open_scratch_unbuffered();
+    if (fd < 0) return 77;
+    platform::close_fd(fd);
+    auto adapter = models::museglimmer::make_adapter();
+    model::LoadRequest req;
+    constexpr int n = 65536 + 481;
+    req.paths = {pack};
+    req.max_context = n + 4096;
+    req.sessions = 1;
+    req.kv = "hkv-nvme";
+    req.draft = false;
+    req.spec = 0;
+    model::Started engine;
+    need(adapter->start(req, engine));
+    auto& sess = *engine.sessions.front();
+    need(sess.prepare());
+    prefill(sess, 0, n);
+    std::vector<core::ConversationKv> before, after;
+    need(sess.save_cells(before, n));
+    check(before.size() == 13, "wrong layer count");
+    const auto full = sess.kv_by_card().at(0).bytes;
+    int tok = 954;
+    for (int i = 0; i < 6; ++i) tok = step(sess, n + i, tok);
+    const auto active = sess.kv_by_card().at(0).bytes;
+    std::printf("dense_backing=%llu active_backing=%llu\n", (unsigned long long) full, (unsigned long long) active);
+    const uint64_t expected = (n - models::museglimmer::Archive::retained - 2 * models::museglimmer::kHkvRecent) * 13ull * 1024;
+    check(active + expected * 9 / 10 < full, "the archived portion is still backed");
+    // A follow-up prompt must bring back the full prefix before it runs attention.
+    prefill(sess, n + 6, 40);
+    need(sess.save_cells(after, n));
+    check(before.size() == after.size(), "restore changed the number of layers");
+    for (size_t i = 0; i < before.size(); ++i)
+        check(before[i].k == after[i].k && before[i].v == after[i].v, "a prefix cell changed");
+    check(sess.kv_by_card().at(0).bytes >= full, "second turn did not expand the prefix");
+    step(sess, n + 46, tok);
+    check(sess.kv_by_card().at(0).bytes < full, "second turn was not archived");
+    sess.kv_trim(0);
+    check(sess.kv_by_card().at(0).bytes == 0, "idle slot retained pages");
+    prefill(sess, 0, 100);
+    step(sess, 100, tok);
+    std::puts("ok real model, follow-up, byte-exact archive, slot reuse");
+    return 0;
+} catch (const std::exception& e) {
+    std::printf("FAIL %s\n", e.what());
+    return 1;
+}

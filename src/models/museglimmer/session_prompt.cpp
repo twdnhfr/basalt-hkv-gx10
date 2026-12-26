@@ -15,6 +15,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (auto b = archive_expand(r.pos); !b.ok()) return b;
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
@@ -36,6 +37,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (archive_.scores && at + n >= kHkvArchiveMin) {
+                archive_.observed = std::min(n, kHkvProbeRows);
+                archive_.observed_at = at + n;
+            }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
@@ -52,6 +57,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             draft_commit(x_->draft.dacc, n, at, stream_);
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
+        }
+        if (archive_.scores && n <= kRows && at + n >= kHkvArchiveMin) {
+            archive_.observed = at == archive_.observed_at ? std::max(1, archive_.observed) : 1;
+            archive_.observed_at = at + n;
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
@@ -139,6 +148,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
+    if (auto b = archive_expand(pos); !b.ok()) return b;
     if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));

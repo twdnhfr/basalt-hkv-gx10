@@ -56,6 +56,11 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
 | `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
+| `hkv` | 13 KiB plus index | FP16 archive with a selective RAM view for decode |
+| `hkv-nvme` | 13 KiB during prefill plus index | FP16 pages on local storage with a compact decode cache |
+
+Both [HorizonKV readers](../architecture/muse-hkv.md) are experimental and can change model output.
+They require a single GPU. The disk mode also requires one slot and a growable pool.
 
 `nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
 tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A
@@ -73,8 +78,10 @@ while it holds a conversation, beside one conversation of the whole `--max-conte
 small buffers; the batch windows' scratch is sized for N slots' rows. `--kv-pool N` and `--kv-pool full` hold a floor as
 for every pooled model, and a start whose `--max-context` or floor does not fit is refused with the numbers.
 
-The running slots decode together in batch windows of up to 64 rows, which read the weights once. A request's tokens and
-log probabilities are the same alone and batched, drafted or not (greedy). Below 16 running slots each slot drafts into
+The running slots decode together in batch windows of up to 64 rows, which read the weights once. With the standard
+readers, greedy tokens and log probabilities are the same alone and batched, with or without drafting. HKV refreshes
+its page selection at window boundaries, so changing the window schedule can change the selected pages.
+Below 16 running slots each slot drafts into
 its share of the window's rows, and the slots' drafter blocks run together in passes of four; from 16 slots a round takes
 one row a slot without drafts, which is faster there, and those rounds skip the drafter's view of the rows: once fewer
 slots run, a slot's drafter reads its context from its first drafted round on.
@@ -84,7 +91,7 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+so the standard readers preserve the target's greedy output. With HKV, compare runs with the same window schedule.
 
 ## Images and video
 

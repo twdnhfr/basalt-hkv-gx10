@@ -16,8 +16,9 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)).
-- **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
-  request gives the same tokens; a split over several cards gives one card's.
+- **Greedy decoding with the standard readers** gives the same tokens across slots, drafting settings and GPU splits.
+  The experimental HKV readers use single-GPU, window-dependent page selection. Identical output across different
+  window schedules has not been established for these readers.
 
 ## Weights
 
@@ -55,6 +56,9 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
 ## KV cache
+
+The experimental [HorizonKV readers](../architecture/muse-hkv.md) keep FP16 cells and approximate attention
+by selecting pages for long-context decode. The short-context results below do not measure that approximation.
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
 channels (272 bytes per position and layer against 512); `fp8` unit-scale E4M3; `nvfp4` stores the 13 global layers as Meta

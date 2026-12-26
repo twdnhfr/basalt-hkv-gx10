@@ -269,6 +269,10 @@ int open_write_unbuffered(const std::string& path) {
     return -1;
 }
 
+int open_scratch_unbuffered() {
+    return -1;
+}
+
 bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {
     if (fd < 0) return false;
     const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -441,6 +445,10 @@ int open_write_utf8(const std::string& path) {
 int open_write_unbuffered(const std::string& path) {
     // A file system that refuses the flag answers -1, and the caller writes through the cache.
     return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+}
+
+int open_scratch_unbuffered() {
+    return ::open(temp_dir().c_str(), O_RDWR | O_TMPFILE | O_CLOEXEC | O_DIRECT, 0600);
 }
 
 bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {

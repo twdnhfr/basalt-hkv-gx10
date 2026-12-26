@@ -8,6 +8,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
+    if (archive_.scores) {
+        if (archive_.cold && r.pos < archive_.observed_at) {
+            if (auto b = archive_expand(r.pos); !b.ok()) return b;
+        } else if (auto b = archive_pack(r.pos); !b.ok()) return b;
+    }
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
@@ -104,6 +109,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
             tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
         }
         tc.w0 = r.pos;
+        tc.archive_shift = archive_.disk_shift();
         tree_compact(tc, stream_);
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
@@ -134,6 +140,13 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
         err = b.message;
         return false;
+    }
+    if (archive_.scores) {
+        const auto result = archive_.cold && r.pos < archive_.observed_at ? archive_expand(r.pos) : archive_pack(r.pos);
+        if (!result.ok()) {
+            err = result.message;
+            return false;
+        }
     }
     return true;
 }

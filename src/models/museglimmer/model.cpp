@@ -36,8 +36,10 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+// --kv's word as the cache format (the adapter checked it).
 KvType kv_type_of(const std::string& kv) {
+    if (kv == "hkv") return KvType::Hkv;
+    if (kv == "hkv-nvme") return KvType::HkvDisk;
     return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
@@ -267,6 +269,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (indexed_kv(kv_) && (req.gpus.cards.size() > 1 || g.n_kv != 2 || g.n_head != 32 || g.hd != kHeadDim || want > 1048576))
+        return {model::Status::Error, "museglimmer: hkv requires one GPU, 32/2 heads of width 128 and at most 1048576 positions"};
+    if (kv_ == KvType::HkvDisk && (req.sessions != 1 || req.kv_floor))
+        return {model::Status::Error, "museglimmer: hkv-nvme requires one slot and a growable KV pool"};
+    if (kv_ == KvType::HkvDisk && !core::vmm::supported())
+        return {model::Status::Error, "museglimmer: hkv-nvme requires CUDA virtual memory management"};
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -504,6 +512,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
+    if (indexed_kv(kv) && (split || g.n_kv != 2 || g.n_head != 32 || g.hd != kHeadDim || want > 1048576)) {
+        p.reason = "museglimmer: hkv requires one GPU, 32/2 heads of width 128 and at most 1048576 positions";
+        return;
+    }
+    if (kv == KvType::HkvDisk && (req.sessions != 1 || req.kv_floor)) {
+        p.reason = "museglimmer: hkv-nvme requires one slot and a growable KV pool";
+        return;
+    }
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;

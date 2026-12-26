@@ -22,7 +22,7 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
-    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    int32_t* io = io_h_ + (size_t) slot * (x_->compact_io ? 3 : 2) * kBatchRows;
     int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
@@ -30,6 +30,10 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
         last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    if (x_->compact_io) {
+        for (int i = 0; i < rows; ++i) io[2 * R + i] = io[R + i] - (int32_t) archive_.shift();
+        cudaMemcpyAsync(x_->compact_io, io + 2 * R, (size_t) rows * 4, cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
     return full_keys_of(last);
@@ -40,6 +44,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    if (tree && x_->compact_io) {
+        int32_t* rebased = tree_h_ + kRows * (kTreeSlots + 1);
+        for (int r = 0; r < rows; ++r)
+            for (int j = 0; j <= 1 + positions[r] - pos0; ++j)
+                rebased[r * kTreeSlots + j] = tree_h_[r * kTreeSlots + j] - (int32_t) archive_.shift();
+        cudaMemcpyAsync(x_->compact_io + x_->R, rebased, (size_t) rows * kTreeSlots * 4, cudaMemcpyHostToDevice, stream_);
+    }
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
@@ -152,10 +163,22 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
+        if (s.window == 0 && x.compact_io) {
+            p.pos = x.compact_io;
+            p.tree = tree ? x.compact_io + x.R : nullptr;
+        }
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
+        // Each segment's root token is committed. Never take another session's query
+        // or a sibling draft as the observation for a refresh.
+        if (p.kv.c[0].probes) {
+            for (int i = 0; i < std::max(1, p.kv.at.n); ++i) {
+                const int start = p.kv.at.n ? p.kv.at.row0[i] : 0;
+                cudaMemcpyAsync(p.kv.c[i].probes, x.qp + start * qd, qd * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            }
+        }
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = p.pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;

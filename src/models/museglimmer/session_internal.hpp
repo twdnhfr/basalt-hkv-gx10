@@ -25,6 +25,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/archive.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/split_run.hpp"
@@ -63,6 +64,7 @@ struct Shared {
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
     wg::Workspace ws;                                                    // the products' split-K sums
     float* attn_scr = nullptr;
+    int32_t* compact_io = nullptr;   // global-only positions and tree table for a packed archive
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
@@ -197,6 +199,9 @@ private:
                  bool tree = false);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
+    void clear_archive();
+    model::Result archive_pack(int64_t pos);
+    model::Result archive_expand(int64_t pos);
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
@@ -237,6 +242,7 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
+    Archive archive_;
     std::vector<core::PooledKv> pooled_;     // per card: its global layers' cells and rings; the main card's the logits too
     std::shared_ptr<Shared> sh_;
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one

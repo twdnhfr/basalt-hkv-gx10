@@ -64,6 +64,8 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    if (auto b = archive_expand(pos); !b.ok()) return b;
+    archive_.observed = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
     draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
@@ -81,6 +83,9 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    if (positions > 0 && archive_.disk_shift()) {
+        if (auto b = archive_expand(positions); !b.ok()) return b;
+    }
     cudaStreamSynchronize(stream_);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
     kv.clear();
@@ -113,6 +118,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
+    clear_archive();
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
@@ -140,12 +146,87 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+void Session::clear_archive() {
+    if (archive_.ram && archive_.cold) {
+        for (const auto& c : caches_)
+            if (c.view && cudaMemsetAsync(c.view, 0, sizeof(int32_t), stream_) != cudaSuccess) stale_ = true;
+    }
+    archive_.reset();
+}
+
+model::Result Session::archive_pack(int64_t pos) {
+    try {
+        if (archive_.cold) {
+            if (pos - archive_.cold >= 2 * kHkvRecent) {
+                archive_.roll(caches_, pos, stream_);
+                if (!archive_.ram) pooled_[0].trim(pos - archive_.shift(), m_.kv_pool(0));
+            }
+            if (pos >= archive_.refresh_at) {
+                archive_.refresh(caches_, pos, stream_);
+                if (!archive_.ram) basalt::log::info("basalt museglimmer", "hkv-nvme: refreshed at %lld, %llu bytes read in total",
+                                  (long long) pos, (unsigned long long) archive_.read);
+            }
+            return {};
+        }
+        if (!archive_.observed || pos < kHkvArchiveMin || pos != archive_.observed_at) return {};
+        const uint64_t before = pooled_[0].backing();
+        archive_.pack(caches_, pos, stream_, hist_);
+        const int64_t active = pos - archive_.shift();
+        if (archive_.ram) {
+            basalt::log::info("basalt museglimmer", "hkv: %lld positions in RAM, %lld active", (long long) pos, (long long) active);
+            return {};
+        }
+        pooled_[0].trim(active, m_.kv_pool(0));
+        basalt::log::info("basalt museglimmer", "hkv-nvme: %lld positions, %lld active, %llu bytes on disk, %llu bytes read, "
+                          "%llu bytes released", (long long) pos, (long long) active, (unsigned long long) archive_.written,
+                          (unsigned long long) archive_.read, (unsigned long long) (before - pooled_[0].backing()));
+    } catch (const std::exception& e) {
+        stale_ = archive_.cold != 0;
+        clear_archive();
+        return {model::Status::Error, std::string("museglimmer: archive pack: ") + e.what()};
+    }
+    return {};
+}
+
+model::Result Session::archive_expand(int64_t pos) {
+    if (!pos || (archive_.ram && archive_.cold)) {
+        clear_archive();
+        return {};
+    }
+    if (!archive_.cold) {
+        if (pos < archive_.observed_at) archive_.observed = 0;
+        return {};
+    }
+    const int64_t n = std::max({pos, archive_.cold, std::min<int64_t>((int64_t) hist_.size(), pooled_[0].backed() + archive_.shift())});
+    bool refused = false;
+    std::string err;
+    if (!pooled_[0].back(n, m_.kv_pool(0), m_.clear_stream(0), refused, err))
+        return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: archive restore: " + err};
+    try {
+        const uint64_t bytes = archive_.written;
+        archive_.expand(caches_, n, stream_);
+        basalt::log::info("basalt museglimmer", "hkv-nvme: restored %llu bytes for a full read", (unsigned long long) bytes);
+    } catch (const std::exception& e) {
+        stale_ = true;
+        clear_archive();
+        return {model::Status::Error, std::string("museglimmer: archive restore: ") + e.what()};
+    }
+    return {};
+}
+
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
+    if (archive_.disk_shift()) positions = std::max<int64_t>(Archive::retained, std::min(positions, m_.context()) - archive_.shift());
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
         const core::OnDevice on(m_.device_of(c));
+        // A pooled array releases whole extents only. Give the packed prefix its own extent
+        // even when a caller reserves the entire prompt in one request.
+        constexpr int64_t resident = Archive::retained + 2 * kHkvRecent;
+        if (!archive_.ram && archive_.scores && positions > resident && pooled_[(size_t) c].backed() < resident &&
+            !pooled_[(size_t) c].back(resident, m_.kv_pool(c), m_.clear_stream(c), refused, err))
+            return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
         if (!pooled_[(size_t) c].back(std::min<int64_t>(positions, m_.context()), m_.kv_pool(c), m_.clear_stream(c), refused, err))
             return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: " + err};
     }
@@ -155,13 +236,14 @@ model::Result Session::kv_back(int64_t positions) {
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
+        clear_archive();
         cudaStreamSynchronize(stream_);
         split_sync();
         graphs_.clear();
         direct_.clear();
         split_graphs_.clear();
         draft_reset(0);   // the drafter's rings go with the fixed region
-    }
+    } else if (archive_.disk_shift()) positions = std::max<int64_t>(Archive::retained, positions - archive_.shift());
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));

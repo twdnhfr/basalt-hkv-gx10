@@ -57,7 +57,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions) {
     const Geometry& g = pack.geo;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -71,6 +71,14 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
         if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
+    if (indexed_kv(kv) && context >= kHkvArchiveMin) {
+        const uint64_t layer = core::cuda_malloc_bytes(kHkvProbeFloats * sizeof(float))
+            + core::cuda_malloc_bytes(hkv_box_bytes(context, g.n_kv, g.hd))
+            + (kv == KvType::Hkv ? core::cuda_malloc_bytes((kHkvKeep + 1) * sizeof(int32_t)) : 0);
+        const uint64_t scores = core::cuda_malloc_bytes(kHkvProbeSamples * (context / kHkvPage) * kMaxHeads * sizeof(float));
+        sum += (uint64_t) std::max(sessions, 1) * (scores + std::count(g.swa.begin(), g.swa.end(), false) * layer);
+        if (kv == KvType::HkvDisk) sum += core::cuda_malloc_bytes(kRows * (1 + kTreeSlots) * sizeof(int32_t));
+    }
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -103,6 +111,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return p;
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
+    if (m.kv_type() == KvType::HkvDisk && m.context() >= kHkvArchiveMin)
+        compact_io = (int32_t*) a(kRows * (1 + kTreeSlots) * sizeof(int32_t));
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -138,6 +148,10 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
+    const bool disk = m_.kv_type() == KvType::HkvDisk && m_.context() >= kHkvArchiveMin;
+    const bool indexed = indexed_kv(m_.kv_type()) && m_.context() >= kHkvArchiveMin;
+    archive_.ram = indexed && !disk;
+    if (indexed) archive_.scores = (float*) alloc(kHkvProbeSamples * (m_.context() / kHkvPage) * kMaxHeads * sizeof(float), ok);
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
@@ -169,6 +183,14 @@ bool Session::init(std::string& err) {
                 c.k = full_at[full_next++];
                 c.v = full_at[full_next++];
                 c.cs = c.vcs = full_cs;
+                if (indexed) {
+                    c.boxes = alloc(hkv_box_bytes(c.cap, g_.n_kv, g_.hd), ok);
+                    c.probes = (float*) alloc(kHkvProbeFloats * sizeof(float), ok);
+                    if (archive_.ram) {
+                        c.view = (int32_t*) alloc((kHkvKeep + 1) * sizeof(int32_t), ok);
+                        if (ok && cudaMemset(c.view, 0, sizeof(int32_t)) != cudaSuccess) ok = false;
+                    }
+                }
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
@@ -204,9 +226,9 @@ bool Session::init(std::string& err) {
     });
     if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
-    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * (disk ? 3 : 2) * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);
-    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
+    if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * (disk ? 2 : 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
