@@ -6,7 +6,7 @@ import random
 from hashlib import sha256
 from pathlib import Path
 
-from recall import api, problem
+from recall import api, checked_server, problem
 
 
 def template(port, text):
@@ -86,13 +86,15 @@ def record_task(port, name, n, seed, *, render=True):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--target", type=Path, required=True, help="Output prefix, e.g. /tmp/bench/struct")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--alias", default="muse-hkv-test")
     parser.add_argument("--name", choices=("recall", "ledger", "source"), required=True)
     parser.add_argument("--tokens", type=int, default=131072)
     parser.add_argument("--seed", type=int, default=425)
     args = parser.parse_args()
     port, n = args.port, args.tokens
+    checked_server(port, args.alias)
     seed = args.seed + n
     if args.name == "recall":
         req, _, expected = problem(port, n, seed)
@@ -101,12 +103,15 @@ def main():
         prompt, expected = record_task(port, args.name, n, seed)
     ids = tokens(port, prompt)
     assert len(ids) == n, (len(ids), n)
-    args.target.with_suffix(".ids").write_text(" ".join(map(str, ids)))
+    # basalt-bench reads one line of comma-separated token IDs per decode fixture.
+    encoded = (",".join(map(str, ids)) + "\n").encode("ascii")
+    args.target.with_suffix(".ids").write_bytes(encoded)
     data = {
         "expected": expected,
         "kind": args.name,
         "seed": seed,
         "tokens": len(ids),
+        "ids_sha256": sha256(encoded).hexdigest(),
         "template_hash": sha256(prompt.encode()).hexdigest(),
     }
     print(json.dumps(data))
