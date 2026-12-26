@@ -1,12 +1,30 @@
 # Basalt HKV
 
-Experimental long-context decoding for **Muse Glimmer 1.5** on a single NVIDIA Blackwell GPU.
-This fork adapts [HorizonKV](https://github.com/ashhart/HKV/tree/2cef2c7a1019070f5b498ab75566572eb8b85f57)
-to [Basalt 0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0) in C++ and CUDA.
-The tested machine was an ASUS Ascent GX10 with a GB10, Arm64 Linux and CUDA 13.0.
+Basalt HKV is an experimental C++ and CUDA port of
+[HorizonKV](https://github.com/ashhart/HKV/tree/2cef2c7a1019070f5b498ab75566572eb8b85f57)
+for **Muse Glimmer 1.5** on a single NVIDIA Blackwell GPU. It builds on
+[Basalt 0.10.0](https://github.com/jesdga95/basalt/tree/v0.10.0).
 
-[Architecture](docs/architecture/muse-hkv.md) · [Muse model](docs/models/museglimmer.md) ·
-[Original Basalt README](README.basalt.md)
+For long prompts, the decoder reads selected pages of the key/value cache on each step. The RAM
+reader keeps the entire archive in memory. The NVMe reader moves older pages to a temporary file.
+Both need space for full FP16 ingest. **Page selection is lossy** and can change the answer.
+
+[Build and run](#build-and-run) · [GX10 results](docs/benchmarks/muse-hkv.md) ·
+[Architecture](docs/architecture/muse-hkv.md) · [Tests](#check-the-port) · [Upstream README](README.basalt.md)
+
+## What changed on the GX10
+
+At 1,048,064 input tokens, the NVMe reader released **12.49 GiB** of mapped KV memory after ingest.
+The first token still took almost 34 minutes. For short answers to a fresh million-token prompt, reading
+the prompt accounts for most of the wait.
+
+![Output rate and cold request latency for the three KV readers on an ASUS Ascent GX10](docs/assets/muse-hkv-gx10.svg)
+
+These are individual cold requests with a modified Muse Glimmer 1.5 30B NVFP4 pack. All three readers
+returned the eight requested codes in order at each tested length. This is a narrow synthetic task.
+In a [separate four-run comparison](docs/benchmarks/muse-hkv.md#controlled-comparison) using identical
+131,072-token inputs and 201 output tokens, the mean decode rate went from 36.47 to 48.42 tokens/s
+with HKV RAM. The GPU power limit was unavailable.
 
 ## Choose a KV reader
 
@@ -16,17 +34,16 @@ The tested machine was an ASUS Ascent GX10 with a GB10, Arm64 Linux and CUDA 13.
 | `--kv hkv` | Keep the FP16 archive in RAM. The GPU follows a page table to read the selected subset. |
 | `--kv hkv-nvme` | Keep selected pages in RAM and move older FP16 cells to a private, temporary file on the SSD. |
 
-Both HKV readers use **full FP16 prefill**. With at least 65,536 prefix positions and usable query
-observations, they select pages for the 13 global layers. The 39 sliding-window layers keep their usual rings.
-Page selection can change answers. Use `--kv fp16` when you need the full-attention reference.
-Keep the same drafting and batching settings when comparing runs. The page selection can depend on
-where a decode window starts.
+With at least 65,536 completed prefix positions and usable query observations, HKV selects pages for
+the 13 global layers. The 39 sliding-window layers keep their usual rings. Keep the same drafting and
+batching settings when comparing runs. The selected pages can depend on where a decode window starts.
+Use `--kv fp16` as the full-attention reference.
 
 ### KV memory for one long conversation
 
 At 1,048,064 input tokens, the GX10 test used 36,927 active positions per global layer.
-These figures cover the global KV cache and HKV-specific buffers only. Weights, the local layers,
-the drafter, conversation checkpoints and general runtime memory are excluded.
+These estimates cover the global KV cache and persistent HKV buffers per slot. They exclude weights,
+local layers, the drafter, conversation checkpoints, temporary host buffers and allocation rounding.
 
 | During decode | RAM archive | NVMe archive |
 | --- | ---: | ---: |
@@ -36,7 +53,7 @@ the drafter, conversation checkpoints and general runtime memory are excluded.
 | **Total global KV and HKV buffers in RAM** | **~13.24 GiB** | **~773 MiB** |
 | Temporary archive on disk | 0 | 12.94 GiB |
 
-Each global position costs 13 KiB across all layers. The active data is included in storage, so
+Each global position costs 13 KiB across the 13 global layers. The active data is included in storage, so
 count it only once. The RAM reader adds about 253 MiB to the full cache. The NVMe reader released
 12.49 GiB of mapped pool memory after ingest and read back 429 MiB for this answer. Its peak
 during ingest still includes the full cache. A new prompt can require restoring all cells.
@@ -44,36 +61,38 @@ The working set changes as the continuation grows.
 
 ## Build and run
 
-Use a compatible Muse Glimmer 1.5 NVFP4 `.basalt` pack. Supply the path through `MODEL`.
-The repository contains no weights. See the [build guide](docs/building.md) for toolchain details.
+The tested configuration uses Arm64 Linux, a single NVIDIA GB10, CUDA 13.0 and Python 3.12.
+Start from the repository root with a compatible [Muse Glimmer 1.5 NVFP4 pack](docs/models/museglimmer.md#pack).
+Model weights are distributed separately. See the [build guide](docs/building.md) for prerequisites.
 
 ```sh
 export MODEL=/path/to/Muse-Glimmer-1.5-30B-NVFP4.basalt
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=museglimmer -DBUILD_TESTING=ON
-cmake --build build --parallel 8 --target basalt basalt-bench
+cmake --build build --parallel 8 --target python_env basalt basalt-bench
 bin/basalt serve "$MODEL" --host 127.0.0.1 --port 8080 --alias muse-hkv-test \
   --kv hkv --max-context 1048576 --spec 16 --max-running 1
 ```
 
-For disk paging, change the reader to `--kv hkv-nvme` and set `TMPDIR` to a private directory on
-the target NVMe filesystem. This mode needs Linux direct I/O with anonymous temporary files,
-CUDA virtual memory management, a growable KV pool and a single slot.
+For NVMe, use `--kv hkv-nvme --kv-pool on --max-running 1` and set `TMPDIR` to a private directory
+on the intended SSD before starting the process. Allow at least 13 GiB of free space for the archive
+at maximum context, plus headroom. This mode needs Linux direct I/O, anonymous temporary files and
+CUDA virtual memory management. The archive contains model state. See [handling sensitive data](SECURITY.md).
 
 ## Check the port
 
-The [native tests](tests/models/museglimmer) exercise the page table, archive rollover, restored
-cells, a follow-up prompt and isolated batch slots. A GPU and a model pack are needed for the
-end-to-end cases. Run the tests separately from timed model requests.
+Stop the example server before running the [native checks](tests/models/museglimmer). They exercise
+the page table, archive rollover, restored cells, follow-up prompts and separate batch slots.
+Use the same SSD-backed `TMPDIR` for the disk tests.
 
 ```sh
 cmake --build build --parallel 8 --target museglimmer_hkv_parity museglimmer_hkv_archive_test museglimmer_hkv_session_test
 BASALT_MUSEGLIMMER_PACK="$MODEL" ctest --test-dir build -R '^museglimmer_hkv_' --output-on-failure
 ```
 
-See the [synthetic retrieval cases](tests/models/museglimmer/retrieval) to check a live server.
-The native HKV code was tested with a modified Muse Glimmer 1.5 NVFP4 pack. The GX10 runs used
-the Python dependencies shipped with Basalt 0.10.0. This source patch updates Pillow and pypdf.
-The updated dependencies were tested separately on macOS with Python 3.12.
+Check that all four tests ran. CTest can report skips when a GPU, model pack or direct I/O is unavailable.
+The [retrieval cases](tests/models/museglimmer/retrieval) exercise a running server instead.
+The [validation notes](docs/benchmarks/muse-hkv.md#validation) include a known discrepancy in the
+upstream drafter test with the modified pack.
 
 ## Credits
 

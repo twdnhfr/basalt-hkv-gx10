@@ -3,6 +3,9 @@
 Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 1.5](../models/museglimmer.md). Pack:
 [model file](../model-file/museglimmer.md).
 
+The weight and accuracy figures below describe the upstream release pack. The
+[GX10 evaluation](../benchmarks/muse-hkv.md) used a modified pack and reports the HKV results separately.
+
 ## Summary
 
 - **The weights are Meta's NVFP4 release, bit for bit.** The converter's verify step rebuilds every release tensor from

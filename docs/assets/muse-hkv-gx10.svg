@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="432" viewBox="0 0 1160 432" role="img" aria-labelledby="title description">
+  <title id="title">Muse Glimmer 1.5 decode rates and cold-request latency on an ASUS Ascent GX10</title>
+  <desc id="description">At 1,048,064 input tokens, FP16 generated 10.6 tokens per second, HKV in RAM 60.1 and HKV on NVMe 58.7. All three spent about 34 to 35 minutes reaching their first token. The results are single runs. Full measurements are in the accompanying table.</desc>
+  <rect x="1" y="1" width="1158" height="430" rx="18" fill="#F8FAFC" stroke="#DBE2ED"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#172336">
+    <text x="40" y="49" font-weight="700" font-size="26">Output tokens per second</text>
+    <text x="40" y="77" font-size="17" fill="#4B5B71">Muse Glimmer 1.5 30B · NVFP4 · DFlash 2 · window 16</text>
+    <path d="M766 34V373" stroke="#CED7E4"/>
+    <text x="795" y="49" font-weight="700" font-size="24">At 1,048,064 tokens</text>
+    <text x="795" y="77" font-size="17" fill="#4B5B71">Elapsed minutes and seconds</text>
+    <rect x="74" y="99" width="100" height="229" fill="#E9EEF5"/>
+    <g font-size="16" fill="#4B5B71" text-anchor="end">
+      <path d="M74 328H574" stroke="#D1DAE6"/><text x="59" y="333">0</text>
+      <path d="M74 257.6H574" stroke="#D1DAE6"/><text x="59" y="262.6">20</text>
+      <path d="M74 187.2H574" stroke="#D1DAE6"/><text x="59" y="192.2">40</text>
+      <path d="M74 116.8H574" stroke="#D1DAE6"/><text x="59" y="121.8">60</text>
+    </g>
+    <path d="M174 99V328" stroke="#98A8BD" stroke-width="1.5" stroke-dasharray="4 5"/>
+    <g font-size="15" text-anchor="middle" fill="#4B5B71">
+      <text x="124" y="256">Dense</text>
+      <text x="124" y="276">decode</text>
+    </g>
+    <g font-size="16" fill="#394B61" text-anchor="middle">
+      <text x="74" y="352">32K</text>
+      <text x="274" y="352">128K</text>
+      <text x="374" y="352">256K</text>
+      <text x="474" y="352">512K</text>
+      <text x="573.9" y="352">1M</text>
+      <text x="324" y="379">Input tokens · logarithmic scale</text>
+    </g>
+    <polyline points="74,122.8 274,177.3 374,216.8 474,267.1 573.9,290.7" fill="none" stroke="#414B5D" stroke-width="3.7" stroke-linejoin="round"/>
+    <circle cx="74" cy="122.8" r="5.6" fill="#414B5D" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="274" cy="177.3" r="5.6" fill="#414B5D" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="374" cy="216.8" r="5.6" fill="#414B5D" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="474" cy="267.1" r="5.6" fill="#414B5D" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="573.9" cy="290.7" r="5.6" fill="#414B5D" stroke="#F8FAFC" stroke-width="1.7"/>
+    <path d="M581 290.7 L599 290 H607" stroke="#414B5D" stroke-width="1.8" fill="none"/>
+    <text x="614" y="296" fill="#414B5D" font-size="17" font-weight="700">10.6 FP16</text>
+    <polyline points="74,146.7 274,133.7 374,131.2 474,115 573.9,116.4" fill="none" stroke="#224FC8" stroke-width="3.7" stroke-linejoin="round"/>
+    <circle cx="74" cy="146.7" r="6" fill="#037467" stroke="#224FC8" stroke-width="3"/>
+    <circle cx="274" cy="133.7" r="5.6" fill="#224FC8" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="374" cy="131.2" r="5.6" fill="#224FC8" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="474" cy="115" r="5.6" fill="#224FC8" stroke="#F8FAFC" stroke-width="1.7"/>
+    <circle cx="573.9" cy="116.4" r="5.6" fill="#224FC8" stroke="#F8FAFC" stroke-width="1.7"/>
+    <path d="M581 116.4 L599 101 H607" stroke="#224FC8" stroke-width="1.8" fill="none"/>
+    <text x="614" y="107" fill="#224FC8" font-size="17" font-weight="700">60.1 HKV RAM</text>
+    <polyline points="74,146.7 274,137.9 374,135.8 474,118.9 573.9,121.4" fill="none" stroke="#037467" stroke-width="3.7" stroke-linejoin="round" stroke-dasharray="8 5"/>
+    <rect x="269.5" y="133.4" width="9" height="9" rx="1" fill="#F8FAFC" stroke="#037467" stroke-width="2.8"/>
+    <rect x="369.5" y="131.3" width="9" height="9" rx="1" fill="#F8FAFC" stroke="#037467" stroke-width="2.8"/>
+    <rect x="469.5" y="114.4" width="9" height="9" rx="1" fill="#F8FAFC" stroke="#037467" stroke-width="2.8"/>
+    <rect x="569.4" y="116.9" width="9" height="9" rx="1" fill="#F8FAFC" stroke="#037467" stroke-width="2.8"/>
+    <path d="M581 121.4 L599 154 H607" stroke="#037467" stroke-width="1.8" fill="none"/>
+    <text x="614" y="160" fill="#037467" font-size="17" font-weight="700">58.7 HKV NVMe</text>
+    <g fill="#4B5B71" font-size="16">
+      <text x="795" y="128">Reader</text>
+      <text x="1000" y="128" text-anchor="end">First token</text>
+      <text x="1117" y="128" text-anchor="end">Full reply</text>
+    </g>
+    <path d="M795 143H1117 M795 194H1117 M795 245H1117 M795 296H1117" stroke="#D1DAE6"/>
+    <g font-size="19" font-weight="700">
+      <text x="795" y="176" fill="#414B5D">FP16</text>
+      <text x="1000" y="176" text-anchor="end">33:49</text>
+      <text x="1117" y="176" text-anchor="end">34:12</text>
+      <text x="795" y="227" fill="#224FC8">HKV RAM</text>
+      <text x="1000" y="227" text-anchor="end">35:22</text>
+      <text x="1117" y="227" text-anchor="end">35:25</text>
+      <text x="795" y="278" fill="#037467">HKV NVMe</text>
+      <text x="1000" y="278" text-anchor="end">33:54</text>
+      <text x="1117" y="278" text-anchor="end">33:57</text>
+    </g>
+    <g font-size="16" fill="#4B5B71">
+      <text x="795" y="328">FP16 generated 248 tokens.</text>
+      <text x="795" y="351">Each HKV reader generated 185.</text>
+      <text x="40" y="409">One cold request per point · ASUS Ascent GX10 · NVIDIA GB10 · power limit unavailable</text>
+    </g>
+  </g>
+</svg>

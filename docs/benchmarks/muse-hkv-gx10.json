@@ -1,0 +1,97 @@
+{
+  "setup": {
+    "device": "ASUS Ascent GX10",
+    "gpu": "NVIDIA GB10",
+    "gpu_count": 1,
+    "power_limit_w": null,
+    "driver": "580.196.07",
+    "cuda": "13.0.88",
+    "os": "Linux arm64",
+    "model": "Muse Glimmer 1.5 30B, modified NVFP4 pack with DFlash 2",
+    "pack_sha256": "4cdbe76038ec152c90b0c27214aa3a79970500ea32f98437c18c88ef2c134efc",
+    "baseline": "a4cfc94f798402d9895a55a68fdd3fafcc6ec429",
+    "matching_port_source": "baf9abdea7f9f0051c02a3a8e249330af9e5abbc",
+    "port_src_tree": "2014b93f4fb0fd712886a7c93c5c8fe9697c2143",
+    "port_include_tree": "5c998b100aae4f56990f13ae1c4d5ff87a24b5dd",
+    "fp16_engine_sha256": "5665e4b3df917cfac3e05a90b59414f3a95f7d42e744439f98f122ead1594f86",
+    "hkv_engine_sha256": "4c48e76bbd3e7d6aaa6d900dc749ca9b24905606d9189ad286ab2264d65bf18b",
+    "http_spec": 16,
+    "http_max_context": 1048576,
+    "http_slots": 1
+  },
+  "cold_requests": [
+    {"kv": "fp16", "prompt_tokens": 32768, "reused": 0, "output_tokens": 201, "prompt_ms": 12196.1, "ttft_s": 12.3, "decode_tok_s": 58.3, "drafts_offered": 418, "drafts_accepted": 169, "elapsed_s": 15.755, "correct": 8, "exact": true, "finish": "stop", "seed": 33193, "request_sha256": "01b5da80999ae6ecb8b5d6130acecdc5763ef0f6f606c05b20a4d609b8cf6503"},
+    {"kv": "fp16", "prompt_tokens": 131072, "reused": 0, "output_tokens": 201, "prompt_ms": 65904.3, "ttft_s": 66.08, "decode_tok_s": 42.8, "drafts_offered": 405, "drafts_accepted": 172, "elapsed_s": 70.786, "correct": 8, "exact": true, "finish": "stop", "seed": 131497, "request_sha256": "5b4fe3dfccbe90d55d85398938473bd91c046dda4746a42b70d1a63e26ffeeed"},
+    {"kv": "fp16", "prompt_tokens": 262144, "reused": 0, "output_tokens": 254, "prompt_ms": 181314.2, "ttft_s": 181.57, "decode_tok_s": 31.6, "drafts_offered": 489, "drafts_accepted": 218, "elapsed_s": 189.627, "correct": 8, "exact": true, "finish": "stop", "seed": 262569, "request_sha256": "0f45b000ff7dd8394b5d1f6539e59b403569fbd6278b6a4eed890e8d12045085"},
+    {"kv": "fp16", "prompt_tokens": 524288, "reused": 0, "output_tokens": 254, "prompt_ms": 561934.2, "ttft_s": 562.38, "decode_tok_s": 17.3, "drafts_offered": 500, "drafts_accepted": 214, "elapsed_s": 577.096, "correct": 8, "exact": true, "finish": "stop", "seed": 524713, "request_sha256": "3bf4dd027f9a79f4b8742ea5d364c420c1443755e8bf419739082beebd832fae"},
+    {"kv": "fp16", "prompt_tokens": 1048064, "reused": 0, "output_tokens": 248, "prompt_ms": 2027321.6, "ttft_s": 2028.56, "decode_tok_s": 10.6, "drafts_offered": 413, "drafts_accepted": 212, "elapsed_s": 2052.108, "correct": 8, "exact": true, "finish": "stop", "seed": 1048489, "request_sha256": "64654882f19665e6833971a1c0017df56df3d23975465a1ca313b85d5bec0004"},
+    {"kv": "hkv", "prompt_tokens": 32768, "reused": 0, "output_tokens": 201, "prompt_ms": 12177.8, "ttft_s": 12.28, "decode_tok_s": 51.5, "drafts_offered": 498, "drafts_accepted": 165, "elapsed_s": 16.189, "correct": 8, "exact": true, "finish": "stop", "seed": 33193, "request_sha256": "01b5da80999ae6ecb8b5d6130acecdc5763ef0f6f606c05b20a4d609b8cf6503"},
+    {"kv": "hkv", "prompt_tokens": 131072, "reused": 0, "output_tokens": 201, "prompt_ms": 67651.3, "ttft_s": 67.84, "decode_tok_s": 55.2, "drafts_offered": 465, "drafts_accepted": 169, "elapsed_s": 71.492, "correct": 8, "exact": true, "finish": "stop", "seed": 131497, "request_sha256": "5b4fe3dfccbe90d55d85398938473bd91c046dda4746a42b70d1a63e26ffeeed"},
+    {"kv": "hkv", "prompt_tokens": 262144, "reused": 0, "output_tokens": 184, "prompt_ms": 182792.5, "ttft_s": 183.1, "decode_tok_s": 55.9, "drafts_offered": 420, "drafts_accepted": 155, "elapsed_s": 186.415, "correct": 8, "exact": true, "finish": "stop", "seed": 262569, "request_sha256": "0f45b000ff7dd8394b5d1f6539e59b403569fbd6278b6a4eed890e8d12045085"},
+    {"kv": "hkv", "prompt_tokens": 524288, "reused": 0, "output_tokens": 248, "prompt_ms": 562753.8, "ttft_s": 563.29, "decode_tok_s": 60.5, "drafts_offered": 524, "drafts_accepted": 212, "elapsed_s": 567.433, "correct": 8, "exact": true, "finish": "stop", "seed": 524713, "request_sha256": "3bf4dd027f9a79f4b8742ea5d364c420c1443755e8bf419739082beebd832fae"},
+    {"kv": "hkv", "prompt_tokens": 1048064, "reused": 0, "output_tokens": 185, "prompt_ms": 2121013.8, "ttft_s": 2122.11, "decode_tok_s": 60.1, "drafts_offered": 390, "drafts_accepted": 158, "elapsed_s": 2125.274, "correct": 8, "exact": true, "finish": "stop", "seed": 1048489, "request_sha256": "64654882f19665e6833971a1c0017df56df3d23975465a1ca313b85d5bec0004"},
+    {"kv": "hkv-nvme", "prompt_tokens": 32768, "reused": 0, "output_tokens": 201, "prompt_ms": 12197.0, "ttft_s": 12.3, "decode_tok_s": 51.5, "drafts_offered": 491, "drafts_accepted": 165, "elapsed_s": 16.207, "correct": 8, "exact": true, "finish": "stop", "seed": 33193, "request_sha256": "01b5da80999ae6ecb8b5d6130acecdc5763ef0f6f606c05b20a4d609b8cf6503"},
+    {"kv": "hkv-nvme", "prompt_tokens": 131072, "reused": 0, "output_tokens": 201, "prompt_ms": 67542.3, "ttft_s": 68.89, "decode_tok_s": 54.0, "drafts_offered": 465, "drafts_accepted": 169, "elapsed_s": 72.62, "correct": 8, "exact": true, "finish": "stop", "seed": 131497, "request_sha256": "5b4fe3dfccbe90d55d85398938473bd91c046dda4746a42b70d1a63e26ffeeed"},
+    {"kv": "hkv-nvme", "prompt_tokens": 262144, "reused": 0, "output_tokens": 184, "prompt_ms": 197548.3, "ttft_s": 199.86, "decode_tok_s": 54.6, "drafts_offered": 420, "drafts_accepted": 155, "elapsed_s": 203.256, "correct": 8, "exact": true, "finish": "stop", "seed": 262569, "request_sha256": "0f45b000ff7dd8394b5d1f6539e59b403569fbd6278b6a4eed890e8d12045085"},
+    {"kv": "hkv-nvme", "prompt_tokens": 524288, "reused": 0, "output_tokens": 248, "prompt_ms": 563447.6, "ttft_s": 566.77, "decode_tok_s": 59.4, "drafts_offered": 524, "drafts_accepted": 212, "elapsed_s": 570.992, "correct": 8, "exact": true, "finish": "stop", "seed": 524713, "request_sha256": "3bf4dd027f9a79f4b8742ea5d364c420c1443755e8bf419739082beebd832fae"},
+    {"kv": "hkv-nvme", "prompt_tokens": 1048064, "reused": 0, "output_tokens": 185, "prompt_ms": 2027757.5, "ttft_s": 2033.87, "decode_tok_s": 58.7, "drafts_offered": 390, "drafts_accepted": 158, "elapsed_s": 2037.103, "correct": 8, "exact": true, "finish": "stop", "seed": 1048489, "request_sha256": "64654882f19665e6833971a1c0017df56df3d23975465a1ca313b85d5bec0004"}
+  ],
+  "nvme_repeat": [
+    {"kv": "hkv-nvme", "prompt_tokens": 262144, "reused": 0, "output_tokens": 184, "prompt_ms": 182010.6, "ttft_s": 184.39, "decode_tok_s": 56.8, "drafts_offered": 405, "drafts_accepted": 156, "elapsed_s": 187.65, "correct": 8, "exact": true, "finish": "stop", "seed": 262569, "request_sha256": "0f45b000ff7dd8394b5d1f6539e59b403569fbd6278b6a4eed890e8d12045085"}
+  ],
+  "global_kv_nvme_1048064": {
+    "prefix_positions": 1048063,
+    "active_positions": 36927,
+    "archive_bytes": 13896450048,
+    "initial_read_bytes": 436207616,
+    "pool_bytes_released": 13407092736,
+    "refresh_at": 1048198,
+    "total_read_bytes": 449839104
+  },
+  "holdout_requests": [
+    {"kv": "fp16", "case": "source", "seed": 729658, "prompt_tokens": 131072, "output_tokens": 267, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "8361255395e02dcd46735465adc9da77e5ebd10a62560baff24314a2499badcf"},
+    {"kv": "fp16", "case": "ledger", "seed": 729690, "prompt_tokens": 131072, "output_tokens": 168, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "f82f507158ca94a7671e226e6af3aebfa2ee1ca1c297a65260b64247ef7a4bcd"},
+    {"kv": "hkv", "case": "source", "seed": 729658, "prompt_tokens": 131072, "output_tokens": 267, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "8361255395e02dcd46735465adc9da77e5ebd10a62560baff24314a2499badcf"},
+    {"kv": "hkv", "case": "ledger", "seed": 729690, "prompt_tokens": 131072, "output_tokens": 168, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "f82f507158ca94a7671e226e6af3aebfa2ee1ca1c297a65260b64247ef7a4bcd"},
+    {"kv": "hkv-nvme", "case": "source", "seed": 729658, "prompt_tokens": 131072, "output_tokens": 267, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "8361255395e02dcd46735465adc9da77e5ebd10a62560baff24314a2499badcf"},
+    {"kv": "hkv-nvme", "case": "ledger", "seed": 729690, "prompt_tokens": 131072, "output_tokens": 168, "reused": 0, "correct": 8, "exact": true, "finish": "stop", "template_sha256": "f82f507158ca94a7671e226e6af3aebfa2ee1ca1c297a65260b64247ef7a4bcd"}
+  ],
+  "conversation_turns": [
+    {"kv": "hkv", "turn": 1, "prompt_tokens": 131044, "reused": 0, "output_tokens": 84, "ttft_s": 67.26, "elapsed_s": 68.697, "correct": 2, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "25f5f482a3411c4095346df41f3fd158309a318978740aafb363ae91f67407b7"},
+    {"kv": "hkv", "turn": 2, "prompt_tokens": 131116, "reused": 131042, "output_tokens": 142, "ttft_s": 0.48, "elapsed_s": 3.224, "correct": 6, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "38d459d59d685bfe360494da4bbf4019cc810f7edec9569f842d9bb50de7514f"},
+    {"kv": "hkv-nvme", "turn": 1, "prompt_tokens": 131044, "reused": 0, "output_tokens": 84, "ttft_s": 68.32, "elapsed_s": 69.753, "correct": 2, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "25f5f482a3411c4095346df41f3fd158309a318978740aafb363ae91f67407b7"},
+    {"kv": "hkv-nvme", "turn": 2, "prompt_tokens": 131116, "reused": 131042, "output_tokens": 142, "ttft_s": 2.23, "elapsed_s": 5.072, "correct": 6, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "38d459d59d685bfe360494da4bbf4019cc810f7edec9569f842d9bb50de7514f"},
+    {"kv": "hkv", "turn": 1, "prompt_tokens": 1044452, "reused": 0, "output_tokens": 84, "ttft_s": 2025.63, "elapsed_s": 2027.554, "correct": 2, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "9f4ed2e38361f577f904835c68537077f6d1f6de2fe7a8f70aeb5372cea99f4c"},
+    {"kv": "hkv", "turn": 2, "prompt_tokens": 1044524, "reused": 1044450, "output_tokens": 155, "ttft_s": 1.68, "elapsed_s": 4.933, "correct": 6, "exact": true, "finish": "stop", "seed": 182013, "messages_sha256": "e90c699e520ce8349c17c574a6364aa7637e795989c45e144316617a2eab411b"}
+  ],
+  "fixture_131072_sha256": "72e6031b4ec5638c51d64147a6141df91bc137b51c4543e006144bdf56af705e",
+  "original_abba_131072": [
+    {"order": "A1", "kv": "fp16", "test": "tg struct", "tokens": 201, "tok_s": 36.0183, "windows": 39, "ms_per_window": 143.09, "passes_per_s": 6.98862, "drafted": 443, "accepted": 163, "decode_ms": 5580.5},
+    {"order": "B1", "kv": "hkv", "test": "tg struct", "tokens": 201, "tok_s": 46.5062, "windows": 40, "ms_per_window": 108.05, "passes_per_s": 9.25497, "drafted": 458, "accepted": 162, "decode_ms": 4322},
+    {"order": "B2", "kv": "hkv", "test": "tg struct", "tokens": 201, "tok_s": 47.6461, "windows": 40, "ms_per_window": 105.465, "passes_per_s": 9.48182, "drafted": 458, "accepted": 162, "decode_ms": 4218.6},
+    {"order": "A2", "kv": "fp16", "test": "tg struct", "tokens": 201, "tok_s": 35.988, "windows": 39, "ms_per_window": 143.21, "passes_per_s": 6.98274, "drafted": 443, "accepted": 163, "decode_ms": 5585.2}
+  ],
+  "original_abba_short": [
+    {"order": "A1", "kv": "fp16", "test": "tg conv", "tokens": 1195, "tok_s": 49.8398, "windows": 263, "ms_per_window": 91.1665, "passes_per_s": 10.9689, "drafted": 3841, "accepted": 933, "decode_ms": 23976.8, "prefill_131234_tok_s": 1860.68},
+    {"order": "B1", "kv": "hkv", "test": "tg conv", "tokens": 1195, "tok_s": 49.7568, "windows": 263, "ms_per_window": 91.3186, "passes_per_s": 10.9507, "drafted": 3841, "accepted": 933, "decode_ms": 24016.8, "prefill_131234_tok_s": 1849.59},
+    {"order": "B2", "kv": "hkv", "test": "tg conv", "tokens": 1195, "tok_s": 49.7759, "windows": 263, "ms_per_window": 91.2837, "passes_per_s": 10.9549, "drafted": 3841, "accepted": 933, "decode_ms": 24007.6, "prefill_131234_tok_s": 1848},
+    {"order": "A2", "kv": "fp16", "test": "tg conv", "tokens": 1195, "tok_s": 49.7421, "windows": 263, "ms_per_window": 91.3456, "passes_per_s": 10.9474, "drafted": 3841, "accepted": 933, "decode_ms": 24023.9, "prefill_131234_tok_s": 1872.07}
+  ],
+  "short_quality_fp16_and_hkv": {
+    "conversations": 417,
+    "rows": 322164,
+    "max_context": 32768,
+    "top_k": 256,
+    "boot": 2000,
+    "kld_mean": 0.117914,
+    "kld_se": 0.00480548,
+    "top1_pct": 89.8663,
+    "top1_pct_se": 0.259861,
+    "ppl_ratio": 1.15095,
+    "ppl_ratio_se": 0.00622851,
+    "missing_ref_ids": 7233840,
+    "rows_target_outside_topk": 0,
+    "reference_sha256": "57e47735e7043c017b43a7cd7da964d73172669bab2142bdf86d9f0c0c32e5fd",
+    "rows_sha256": "383f72f80ca553ca2cda1ced045343ec24acaff1909baae57d445787be4d2b65"
+  }
+}
