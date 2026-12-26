@@ -64,7 +64,13 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    // A ring checkpoint alone cannot reconstruct a failed layer sweep.
+    if (archive_.streaming && pos && (stale_ || (!archive_.cold && pos > kStreamLimit))) return stale();
     if (auto b = archive_expand(pos); !b.ok()) return b;
+    if (archive_.streaming && archive_.cold) {
+        archive_.pending = archive_.reusable = true;
+        archive_.question_at = pos;
+    }
     archive_.observed = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     stale_ = false;
@@ -83,7 +89,18 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
-    if (positions > 0 && archive_.disk_shift()) {
+    if (archive_.streaming && positions > (int64_t) hist_.size())
+        return {model::Status::Error, "museglimmer: snapshot past live prefix"};
+    std::unique_ptr<void, decltype(&cudaFree)> staging(nullptr, cudaFree);
+    if (positions > 0 && archive_.streaming && archive_.cold) {
+        void* p = nullptr;
+        const uint64_t cells = (positions + kHkvPage - 1) / kHkvPage * kHkvPage;
+        if (cudaMalloc(&p, cells * kHkvCellBytes) != cudaSuccess) {
+            cudaGetLastError();
+            return {model::Status::Error, "museglimmer: hkv-stream snapshot staging failed"};
+        }
+        staging.reset(p);
+    } else if (positions > 0 && archive_.disk_shift()) {
         if (auto b = archive_expand(positions); !b.ok()) return b;
     }
     cudaStreamSynchronize(stream_);
@@ -99,7 +116,15 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.cells = positions;
         k.heads = s.n_kv;
         k.head_dim = s.hd;
-        const int64_t cs = caches_[(size_t) l].cs;
+        auto layer = caches_[(size_t) l];
+        if (staging) {
+            try {
+                layer = archive_.snapshot_layer(layer, kv.size(), positions, staging.get(), stream_);
+            } catch (const std::exception& e) {
+                return {model::Status::Error, std::string("museglimmer: hkv-stream export: ") + e.what()};
+            }
+        }
+        const int64_t cs = layer.cs;
         const size_t row = cell_bytes();
         const auto down = [&](const void* dev, core::ConversationBuffer& to) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
@@ -109,7 +134,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.k.resize_for_overwrite(run);
         k.v.resize_for_overwrite(run);
         const core::OnDevice on(m_.device_of(m_.card_of(l)));   // [split] the cells' card: its pool maps them for it alone
-        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+        if (!down(layer.k, k.k) || !down(layer.v, k.v))
             return {model::Status::Error, "museglimmer: reading a cache back failed"};
         kv.push_back(std::move(k));
     }
@@ -119,10 +144,16 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "museglimmer: positions past the context"};
     clear_archive();
+    if (archive_.streaming) stale_ = true;
     if (model::Result b = kv_back(positions); !b.ok()) return b;
     cudaStreamSynchronize(stream_);
     draft_reset(positions);
     if (!split_sync()) return {model::Status::Error, "museglimmer: a card's stream failed"};
+    if (archive_.streaming && positions >= kHkvArchiveMin) {
+        const auto result = stream_import(kv, positions);
+        stale_ = !result.ok();
+        return result;
+    }
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
         if (g_.swa[(size_t) l]) continue;
@@ -143,6 +174,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    if (archive_.streaming) stale_ = false;
     return {};
 }
 
@@ -159,14 +191,32 @@ model::Result Session::archive_pack(int64_t pos) {
         if (archive_.cold) {
             if (pos - archive_.cold >= 2 * kHkvRecent) {
                 archive_.roll(caches_, pos, stream_);
-                if (!archive_.ram) pooled_[0].trim(pos - archive_.shift(), m_.kv_pool(0));
+                if (!archive_.ram) {
+                    const int64_t floor = archive_.streaming ? Archive::retained + 2 * kHkvRecent : 0;
+                    pooled_[0].trim(std::max(floor, pos - archive_.shift()), m_.kv_pool(0));
+                }
             }
-            if (pos >= archive_.refresh_at) {
+            if (archive_.streaming && (archive_.pending || archive_.active.empty())) {
+                if (auto b = start_turn(pos); !b.ok()) return b;
+                const uint64_t before = archive_.read;
+                archive_.finish_turn(caches_, pos, stream_, hist_);
+                basalt::log::info("basalt museglimmer", "hkv-stream: reused %lld archived positions, %llu overlay bytes read",
+                                  (long long) archive_.cold, (unsigned long long) (archive_.read - before));
+            } else if (pos >= archive_.refresh_at) {
                 archive_.refresh(caches_, pos, stream_);
-                if (!archive_.ram) basalt::log::info("basalt museglimmer", "hkv-nvme: refreshed at %lld, %llu bytes read in total",
-                                  (long long) pos, (unsigned long long) archive_.read);
+                if (!archive_.ram) basalt::log::info("basalt museglimmer", "%s: refreshed at %lld, %llu bytes read in total",
+                                  kv_name(m_.kv_type()), (long long) pos, (unsigned long long) archive_.read);
             }
             return {};
+        }
+        if (archive_.streaming && pos > kStreamLimit) return stale();
+        if (archive_.streaming && pos >= kHkvArchiveMin && (!archive_.observed || pos != archive_.observed_at)) {
+            // A long decode can cross the threshold without a prompt observation.
+            for (const auto& c : caches_)
+                if (c.probes && cudaMemsetAsync(c.probes, 0, kMaxHeads * kHeadDim * sizeof(float), stream_) != cudaSuccess)
+                    return {model::Status::Error, "museglimmer: failed to initialize query"};
+            archive_.observed = 1;
+            archive_.observed_at = pos;
         }
         if (!archive_.observed || pos < kHkvArchiveMin || pos != archive_.observed_at) return {};
         const uint64_t before = pooled_[0].backing();
@@ -177,8 +227,8 @@ model::Result Session::archive_pack(int64_t pos) {
             return {};
         }
         pooled_[0].trim(active, m_.kv_pool(0));
-        basalt::log::info("basalt museglimmer", "hkv-nvme: %lld positions, %lld active, %llu bytes on disk, %llu bytes read, "
-                          "%llu bytes released", (long long) pos, (long long) active, (unsigned long long) archive_.written,
+        basalt::log::info("basalt museglimmer", "%s: %lld positions, %lld active, %llu bytes on disk, %llu bytes read, "
+                          "%llu bytes released", kv_name(m_.kv_type()), (long long) pos, (long long) active, (unsigned long long) archive_.written,
                           (unsigned long long) archive_.read, (unsigned long long) (before - pooled_[0].backing()));
     } catch (const std::exception& e) {
         stale_ = archive_.cold != 0;
@@ -197,15 +247,29 @@ model::Result Session::archive_expand(int64_t pos) {
         if (pos < archive_.observed_at) archive_.observed = 0;
         return {};
     }
+    if (archive_.streaming && pos >= kHkvArchiveMin) {
+        try {
+            if (pos < archive_.observed_at) {
+                archive_.rewind(caches_, pos, stream_);
+                archive_.pending = true;
+            }
+        } catch (const std::exception& e) {
+            stale_ = true;
+            clear_archive();
+            return {model::Status::Error, std::string("museglimmer: hkv-stream rewind: ") + e.what()};
+        }
+        return {};
+    }
     const int64_t n = std::max({pos, archive_.cold, std::min<int64_t>((int64_t) hist_.size(), pooled_[0].backed() + archive_.shift())});
     bool refused = false;
     std::string err;
-    if (!pooled_[0].back(n, m_.kv_pool(0), m_.clear_stream(0), refused, err))
+    const int64_t restore = archive_.streaming ? (pos + kHkvPage - 1) / kHkvPage * kHkvPage : n;
+    if (!pooled_[0].back(restore, m_.kv_pool(0), m_.clear_stream(0), refused, err))
         return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: archive restore: " + err};
     try {
-        const uint64_t bytes = archive_.written;
-        archive_.expand(caches_, n, stream_);
-        basalt::log::info("basalt museglimmer", "hkv-nvme: restored %llu bytes for a full read", (unsigned long long) bytes);
+        const uint64_t bytes = archive_.streaming ? std::min(restore, archive_.cold) * (uint64_t) cells_bytes(1) : archive_.written;
+        archive_.expand(caches_, archive_.streaming ? pos : n, stream_);
+        basalt::log::info("basalt museglimmer", "%s: restored %llu bytes for a full read", kv_name(m_.kv_type()), (unsigned long long) bytes);
     } catch (const std::exception& e) {
         stale_ = true;
         clear_archive();
@@ -217,6 +281,11 @@ model::Result Session::archive_expand(int64_t pos) {
 // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
 model::Result Session::kv_back(int64_t positions) {
     if (archive_.disk_shift()) positions = std::max<int64_t>(Archive::retained, std::min(positions, m_.context()) - archive_.shift());
+    if (archive_.streaming) {
+        constexpr int64_t resident = Archive::retained + 2 * kHkvRecent;
+        positions = archive_.cold ? std::clamp<int64_t>(positions, resident, resident + kChunk)
+                                  : std::min<int64_t>(positions, kStreamLimit);
+    }
     for (int c = 0; c < m_.cut().cards(); ++c) {   // each card's layers from its own pool
         bool refused = false;
         std::string err;
@@ -236,6 +305,7 @@ model::Result Session::kv_back(int64_t positions) {
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
+        if (archive_.streaming) hist_.clear();
         clear_archive();
         cudaStreamSynchronize(stream_);
         split_sync();
@@ -243,7 +313,10 @@ void Session::kv_trim(int64_t positions) {
         direct_.clear();
         split_graphs_.clear();
         draft_reset(0);   // the drafter's rings go with the fixed region
-    } else if (archive_.disk_shift()) positions = std::max<int64_t>(Archive::retained, positions - archive_.shift());
+    } else if (archive_.disk_shift()) {
+        const int min_keep = Archive::retained + (archive_.streaming ? 2 * kHkvRecent : 0);
+        positions = std::max<int64_t>(min_keep, positions - archive_.shift());
+    }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
         pooled_[(size_t) c].trim(positions, m_.kv_pool(c));

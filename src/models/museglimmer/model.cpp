@@ -40,6 +40,7 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMi
 KvType kv_type_of(const std::string& kv) {
     if (kv == "hkv") return KvType::Hkv;
     if (kv == "hkv-nvme") return KvType::HkvDisk;
+    if (kv == "hkv-stream") return KvType::HkvStream;
     return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
@@ -50,7 +51,8 @@ uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
     uint64_t n = pool_fixed_bytes(g, drafter);
     for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) *
+             (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) pool_positions(kv, context));
     return n;
 }
 
@@ -103,7 +105,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
     s.plan.conv = [=](int64_t p) {
-        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
+        return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, pool_positions(kv, context)) * full_b, gran) +
                core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
     };
     return s;
@@ -255,7 +257,11 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
+    const int rows = sweep_rows(context);
+    const int64_t taps = g.draft.layers ? std::min<int64_t>(rows, draft_ring_cells(g.draft) + kChunk - 1) : 0;
+    const uint64_t sweep = kv == KvType::HkvStream && context > kHkvArchiveMin
+        ? sweep_bytes(context, rows, g.n_embd, taps) : 0;
+    return attach_bytes(p, context, kv, sessions) + 256 * kMiB + sweep;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -271,10 +277,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (indexed_kv(kv_) && (req.gpus.cards.size() > 1 || g.n_kv != 2 || g.n_head != 32 || g.hd != kHeadDim || want > 1048576))
         return {model::Status::Error, "museglimmer: hkv requires one GPU, 32/2 heads of width 128 and at most 1048576 positions"};
-    if (kv_ == KvType::HkvDisk && (req.sessions != 1 || req.kv_floor))
-        return {model::Status::Error, "museglimmer: hkv-nvme requires one slot and a growable KV pool"};
-    if (kv_ == KvType::HkvDisk && !core::vmm::supported())
-        return {model::Status::Error, "museglimmer: hkv-nvme requires CUDA virtual memory management"};
+    if (disk_kv(kv_) && (req.sessions != 1 || req.kv_floor))
+        return {model::Status::Error, "museglimmer: NVMe readers require one slot and a growable KV pool"};
+    if (kv_ == KvType::HkvStream && g.swa.back())
+        return {model::Status::Error, "museglimmer: hkv-stream requires a global final layer"};
+    if (disk_kv(kv_) && !core::vmm::supported())
+        return {model::Status::Error, "museglimmer: NVMe readers require CUDA virtual memory management"};
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -516,8 +524,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "museglimmer: hkv requires one GPU, 32/2 heads of width 128 and at most 1048576 positions";
         return;
     }
-    if (kv == KvType::HkvDisk && (req.sessions != 1 || req.kv_floor)) {
-        p.reason = "museglimmer: hkv-nvme requires one slot and a growable KV pool";
+    if (disk_kv(kv) && (req.sessions != 1 || req.kv_floor)) {
+        p.reason = "museglimmer: NVMe readers require one slot and a growable KV pool";
+        return;
+    }
+    if (kv == KvType::HkvStream && g.swa.back()) {
+        p.reason = "museglimmer: hkv-stream requires a global final layer";
         return;
     }
     p.kv = ask.kv;

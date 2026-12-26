@@ -2,6 +2,7 @@
 // a shifted continuation, a second prompt and a slot reset without retaining old pages.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/archive.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -22,9 +23,13 @@ void check(bool value, const char* text) {
 void need(const model::Result& result) {
     if (!result.ok()) throw std::runtime_error(result.message);
 }
-void prefill(model::ModelSession& session, int64_t pos, int count) {
+std::vector<int32_t> fixture(int64_t pos, int count) {
     std::vector<int32_t> input(count);
     for (int i = 0; i < count; ++i) input[i] = 1000 + (int32_t) (((i + pos) * 7919) % 100000);
+    return input;
+}
+void prefill(model::ModelSession& session, int64_t pos, int count, int shift = 0) {
+    const auto input = fixture(pos + shift, count);
     model::PrefillRequest req;
     req.tokens = input.data();
     req.n_tokens = req.total_tokens = count;
@@ -90,12 +95,108 @@ void batch_test(const char* pack) {
     std::puts("ok two concurrent contexts vs solo controls before and after refresh");
 }
 
+// Compare the staged prefill to the previous NVMe reader, then ask two
+// different questions at the same checkpoint and branch back to the first.
+void stream_test(const char* pack) {
+    constexpr int boundary = 65536 + 2048;
+    constexpr int n = boundary + 4 * 2048 + 7;
+    std::vector<core::ConversationKv> reference;
+    std::vector<float> logits;
+    uint64_t full = 0;
+    for (bool streamed : {false, true}) {
+        auto adapter = models::museglimmer::make_adapter();
+        model::LoadRequest req;
+        req.max_context = 131072;
+        req.paths = {pack};
+        req.sessions = 1;
+        req.kv = streamed ? "hkv-stream" : "hkv-nvme";
+        req.spec = 16;
+        req.draft = true;
+        model::Started engine;
+        need(adapter->start(req, engine));
+        auto& session = *engine.sessions.front();
+        need(session.prepare());
+        need(session.kv_back(req.max_context));
+        const auto reserved = session.kv_by_card().at(0).bytes;
+        if (!streamed) full = reserved;
+        else check(reserved + (uint64_t) (req.max_context - 67584) * 13 * 1024 * 9 / 10 < full, "full context reserved");
+        prefill(session, 0, boundary);
+        prefill(session, boundary, 7);   // a short window immediately beyond the physical mapping
+        prefill(session, boundary + 7, n - boundary - 7);
+        std::vector<core::ConversationKv> image;
+        need(session.save_cells(image, n));
+        auto compare = [&] {
+            check(image.size() == reference.size() && reference.size() == 13, "snapshot layer count");
+            for (size_t i = 0; i < image.size(); ++i)
+                check(image[i].k == reference[i].k && image[i].v == reference[i].v, "different FP16 prefix cells");
+        };
+        const int vocab = (int) engine.model->desc().n_vocab;
+        if (!streamed) {
+            reference = std::move(image);
+            step(session, n, 954);
+            logits.resize(vocab);
+            need(session.copy_logits(0, logits.data()));
+            continue;
+        }
+        compare();
+        const auto active = session.kv_by_card().at(0).bytes;
+        check(active < reserved, "sweep failed to release unused cells");
+        core::RunningState rs;
+        need(session.running_state(n, true, rs));
+        std::vector<uint8_t> ring(rs.bytes());
+        std::string err;
+        check(core::running_copy_out(rs, ring.data(), err), "reading the checkpoint failed");
+        step(session, n, 954);
+        std::vector<float> check_logits(vocab);
+        need(session.copy_logits(0, check_logits.data()));
+        check(logits == check_logits, "single-turn logits differ after a multi-sweep prefill");
+        const auto branch = [&](int len, int shift) {
+            core::RunningState restore;
+            need(session.running_state(n, false, restore));
+            check(core::running_copy_in(restore, ring.data(), err), "writing the checkpoint failed");
+            need(session.running_restored(n, ring.data()));
+            prefill(session, n, len, shift);
+            step(session, n + len, 954);
+            check(session.kv_by_card().at(0).bytes <= active, "a follow-up expanded the archive");
+            std::vector<float> got(vocab);
+            need(session.copy_logits(0, got.data()));
+            return got;
+        };
+        const auto a = branch(42, 0), b = branch(7, 37);
+        check(a != b && a == branch(42, 0), "the previous question leaked into a checkpoint");
+        check(b == branch(7, 37), "short prompt graph reused the wrong view");
+        branch(9250, 163);
+        check(a == branch(42, 0), "rolling a long continuation changed the shared prefix");
+        need(session.save_cells(image, n));
+        compare();
+        session.kv_trim(0);
+        need(session.prepare());
+        need(session.restore_cells(reference, n));
+        const auto history = fixture(0, n);
+        need(session.set_history(history.data(), n));
+        check(a == branch(42, 0), "parked conversation restored a different prefix");
+        need(session.save_cells(image, n));
+        compare();
+        session.kv_trim(0);
+        prefill(session, 0, 64);
+        step(session, 64, 954);
+        model::DecodeRequest gap;
+        gap.tokens = history.data();
+        gap.pos = n;
+        gap.n_tokens = 1;
+        check(!session.decode_window(gap).ok(), "accepted a discontinuous prefix");
+        std::printf("ok identical cells and first logits, branches, long rewind, export/import, slot reuse, bytes=%llu/%llu/%llu\n",
+                    (unsigned long long) full, (unsigned long long) reserved, (unsigned long long) active);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
     int devices = 0;
     const bool batch = argc > 1 && std::strcmp(argv[1], "--batch") == 0;
-    const char* pack = argc > 1 && !batch ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
+    const bool streamed = argc > 1 && std::strcmp(argv[1], "--stream") == 0;
+    const char* pack = argc > 1 && !batch && !streamed ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
     if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     if (batch) {
         batch_test(pack);
@@ -104,6 +205,10 @@ int main(int argc, char** argv) try {
     int fd = platform::open_scratch_unbuffered();
     if (fd < 0) return 77;
     platform::close_fd(fd);
+    if (streamed) {
+        stream_test(pack);
+        return 0;
+    }
     auto adapter = models::museglimmer::make_adapter();
     model::LoadRequest req;
     constexpr int n = 65536 + 481;

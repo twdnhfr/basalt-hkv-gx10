@@ -14,6 +14,7 @@
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,6 +25,20 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+// Streamed prefill maps a dense prefix and at most one extra chunk for the
+// transition. Later layers share one chronological KV staging range.
+constexpr int kStreamLimit = kHkvArchiveMin + kChunk;
+inline int64_t pool_positions(KvType kv, int64_t context) {
+    return kv == KvType::HkvStream ? std::min<int64_t>(context, kStreamLimit) : context;
+}
+inline int sweep_rows(int64_t length) {
+    // At most 32 passes over a prompt up to 768 Ki tokens. Longer inputs
+    // cap the number of residual rows rather than growing addressable KV.
+    return kChunk * std::clamp((int) ((length + 32767) / 32768), 1, 24);
+}
+inline uint64_t sweep_bytes(int64_t length, int rows, int width, int64_t tap_rows) {
+    return (uint64_t) length * kHkvCellBytes + (uint64_t) (rows + tap_rows) * width * sizeof(float);
+}
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};

@@ -23,6 +23,7 @@ class MuseGlimmerModel;
 struct Geometry;
 struct DraftState;
 struct Mat;
+struct Archive;
 
 /// The prompt path's buffers, shared by the model's sessions (one read at a time), and its chunk forward.
 class PromptPath {
@@ -36,11 +37,12 @@ public:
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1);
+               int l1 = -1, const Archive* archive = nullptr);
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
-    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1);
+    void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
+                 const Archive* archive = nullptr);
     /// The positions pos0 .. pos0 + rows - 1 on the card for forward() (staged before the call returns), queued on `st`.
     const int32_t* positions(int rows, int64_t pos0, cudaStream_t st);
     /// [vision] The buffers go back to the driver while a request's pictures are encoded (park) and come back after
@@ -61,7 +63,10 @@ public:
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced);
+                 bool paced, const Archive* archive = nullptr, bool resume = false);
+    /// One canonical chunk in a layerwise sweep. Its residual and draft sum survive the next chunk.
+    void sweep_part(const int32_t* tokens, int rows, int64_t pos0, int l0, int l1, float* x, float* dacc,
+                    DraftState* ds, const std::vector<SegKv>& caches, cudaStream_t st);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]

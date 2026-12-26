@@ -6,6 +6,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "models/museglimmer/archive.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -37,7 +38,7 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
-    io_ = c.take<int32_t>(2 * C);
+    io_ = c.take<int32_t>(3 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -70,7 +71,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
+    if (cudaMallocHost((void**) &io_h_, 3 * (size_t) kChunk * 4) != cudaSuccess ||
         (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -144,16 +145,17 @@ const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     return io_ + kChunk;
 }
 
-void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
+void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1,
+                         const Archive* archive) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
     cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
     cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
-    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false);
+    forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, archive);
 }
 
 void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
-                       int l1) {
+                       int l1, const Archive* archive) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     cudaEventSynchronize(staged_);
@@ -167,7 +169,25 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
-    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
+    forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, archive);
+}
+
+void PromptPath::sweep_part(const int32_t* tokens, int rows, int64_t pos0, int l0, int l1, float* x, float* dacc,
+                            DraftState* ds, const std::vector<SegKv>& caches, cudaStream_t st) {
+    struct Restore {
+        float*& slot;
+        float* old;
+        ~Restore() { slot = old; }
+    } restore_x{x_, x_}, restore_tap{dacc_, dacc_};
+    x_ = x;
+    dacc_ = dacc;
+    if (!l0) chunk(tokens, rows, pos0, caches, st, false, l1);
+    else forward(l0, l1, rows, pos0, positions(rows, pos0, st), caches, st, false, nullptr, true);
+    if (ds && l1 == m_->geo().n_layers) {
+        draft_commit(*ds, rows, pos0, st);
+        // The next chunk may reuse the same pinned position buffer.
+        if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("hkv-stream: draft commit failed");
+    }
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
@@ -190,14 +210,20 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
-                         cudaStream_t st, bool paced) {
+                         cudaStream_t st, bool paced, const Archive* archive, bool resume) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
-    if (l0 == 0) attn_input(0);
+    if (l0 == 0 || resume) attn_input(l0);
+    const int64_t shift = archive ? archive->input_shift() : 0;
+    if (shift) {
+        for (int i = 0; i < rows; ++i) io_h_[2 * kChunk + i] = (int32_t) (pos0 + i - shift);
+        cudaMemcpyAsync(io_ + 2 * kChunk, io_h_ + 2 * kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+        cudaEventRecord(staged_, st);
+    }
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -214,14 +240,17 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
-        p.kv.c[0] = caches[(size_t) l];
+        p.kv.c[0] = archive ? archive->visible(caches[(size_t) l]) : caches[(size_t) l];
+        const bool compact = shift && !s.window;
+        if (compact) p.pos = io_ + 2 * kChunk;
         attn_prep(p, rows, st);
         if (auto* q = p.kv.c[0].probes; q && pos0 + rows >= kHkvArchiveMin) {
             const int count = std::min(rows, kHkvProbeRows);
             cudaMemcpyAsync(q, qp_ + (rows - count) * qd, count * qd * sizeof(float), cudaMemcpyDeviceToDevice, st);
         }
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
+        a.q = qp_, a.pos0 = pos0 - (compact ? shift : 0), a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s;
+        a.kv_type = m.layer_kv_type(l), a.kv = p.kv.c[0];
         a.out = att_;
         attn_prompt(a, rows, st);
         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);

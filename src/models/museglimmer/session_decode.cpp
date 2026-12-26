@@ -4,16 +4,27 @@
 
 namespace basalt::models::museglimmer {
 
+model::Result Session::reserve_window(const model::DecodeRequest& r) {
+    if (archive_.streaming && (r.pos < 0 || r.pos > (int64_t) hist_.size()))
+        return {model::Status::Refused, "museglimmer: hkv-stream requires a contiguous decode window"};
+    if (archive_.streaming && r.n_tokens > kChunk && r.pos + r.n_tokens > kStreamLimit)
+        return {model::Status::Refused, "museglimmer: packed decode window exceeds the staging capacity"};
+    if (archive_.scores) {
+        if (archive_.cold && r.pos < archive_.observed_at) {
+            if (auto b = archive_expand(r.pos); !b.ok()) return b;
+            if (archive_.streaming)
+                if (auto b = archive_pack(r.pos); !b.ok()) return b;
+        } else if (auto b = archive_pack(r.pos); !b.ok()) return b;
+    }
+    if (archive_.streaming && archive_.cold) archive_.reusable = true;
+    return kv_back(r.pos + r.n_tokens);
+}
+
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
-    if (archive_.scores) {
-        if (archive_.cold && r.pos < archive_.observed_at) {
-            if (auto b = archive_expand(r.pos); !b.ok()) return b;
-        } else if (auto b = archive_pack(r.pos); !b.ok()) return b;
-    }
-    if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
+    if (auto b = reserve_window(r); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -137,16 +148,9 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = stale().message;
         return false;
     }
-    if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
+    if (model::Result b = reserve_window(r); !b.ok()) {
         err = b.message;
         return false;
-    }
-    if (archive_.scores) {
-        const auto result = archive_.cold && r.pos < archive_.observed_at ? archive_expand(r.pos) : archive_pack(r.pos);
-        if (!result.ok()) {
-            err = result.message;
-            return false;
-        }
     }
     return true;
 }

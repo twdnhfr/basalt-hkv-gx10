@@ -43,7 +43,7 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
-    if (!m_->has_drafter()) return;
+    if (!m_->has_drafter() || (!dacc_ && !main_)) return;
     const int E = m_->geo().n_embd;
     if (main_) {   // [split] a later card: the rows to the main card, whose path runs the tap (the staging free once it has)
         int dev = 0;

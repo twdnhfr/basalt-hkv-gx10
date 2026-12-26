@@ -202,12 +202,18 @@ private:
     void clear_archive();
     model::Result archive_pack(int64_t pos);
     model::Result archive_expand(int64_t pos);
+    model::Result reserve_window(const model::DecodeRequest& r);
+    model::Result sweep_prompt(const model::PrefillRequest& r, int& start, int end);
+    void sweep_window(const int32_t* tokens, int rows, int64_t pos, int l0, int l1, const SegKv& dense);
+    model::Result start_turn(int64_t pos);
+    model::Result stream_import(const std::vector<core::ConversationKv>& kv, int64_t positions);
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
-    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
+    void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false,
+                const SegKv* dense = nullptr);
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);

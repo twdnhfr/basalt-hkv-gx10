@@ -77,7 +77,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
             + (kv == KvType::Hkv ? core::cuda_malloc_bytes((kHkvKeep + 1) * sizeof(int32_t)) : 0);
         const uint64_t scores = core::cuda_malloc_bytes(kHkvProbeSamples * (context / kHkvPage) * kMaxHeads * sizeof(float));
         sum += (uint64_t) std::max(sessions, 1) * (scores + std::count(g.swa.begin(), g.swa.end(), false) * layer);
-        if (kv == KvType::HkvDisk) sum += core::cuda_malloc_bytes(kRows * (1 + kTreeSlots) * sizeof(int32_t));
+        if (disk_kv(kv)) sum += core::cuda_malloc_bytes(kRows * (1 + kTreeSlots) * sizeof(int32_t));
     }
     int32_t* pick = nullptr;
     float* lp = nullptr;
@@ -111,7 +111,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         return p;
     };
     lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
-    if (m.kv_type() == KvType::HkvDisk && m.context() >= kHkvArchiveMin)
+    if (disk_kv(m.kv_type()) && m.context() >= kHkvArchiveMin)
         compact_io = (int32_t*) a(kRows * (1 + kTreeSlots) * sizeof(int32_t));
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
@@ -148,9 +148,10 @@ bool Session::init(std::string& err) {
     }
     bool ok = true;
     caches_.assign((size_t) g_.n_layers, SegKv{});
-    const bool disk = m_.kv_type() == KvType::HkvDisk && m_.context() >= kHkvArchiveMin;
+    const bool disk = disk_kv(m_.kv_type()) && m_.context() >= kHkvArchiveMin;
     const bool indexed = indexed_kv(m_.kv_type()) && m_.context() >= kHkvArchiveMin;
     archive_.ram = indexed && !disk;
+    archive_.streaming = indexed && m_.kv_type() == KvType::HkvStream;
     if (indexed) archive_.scores = (float*) alloc(kHkvProbeSamples * (m_.context() / kHkvPage) * kMaxHeads * sizeof(float), ok);
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
@@ -167,7 +168,7 @@ bool Session::init(std::string& err) {
         {
             std::vector<uint64_t> full, ring;
             pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
-            if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
+            if (!full.empty() && (full_cs = pooled.add_cells(full, pool_positions(m_.kv_type(), m_.context()), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
         size_t full_next = 0, ring_next = 0;

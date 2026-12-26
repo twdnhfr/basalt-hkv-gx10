@@ -14,10 +14,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
     if (stale_ && r.pos > 0) return stale();
+    if (archive_.streaming && (r.pos < 0 || r.pos > (int64_t) hist_.size() || r.beside))
+        return {model::Status::Refused, "museglimmer: hkv-stream requires a contiguous solo prompt"};
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (auto b = archive_expand(r.pos); !b.ok()) return b;
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    const bool followup = archive_.streaming && archive_.cold && archive_.reusable;
+    if (followup) {
+        archive_.question_at = r.pos;
+        archive_.observed = 0;
+        if (auto b = start_turn(r.pos); !b.ok()) return b;
+    }
+    const int anchor = followup ? archive_.first_anchor(hist_, r.tokens, r.n_tokens) : 0;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
@@ -26,11 +35,25 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        // A causal anchor supplies evidence before the later question rows run
+        // attention. Never rank a prefix with observations from a later row.
+        if (followup && archive_.pending && t0 < anchor) n = std::min({n, kRows, anchor - t0});
+        if (archive_.streaming && !followup && at >= kHkvArchiveMin &&
+            (archive_.cold || r.pos + r.n_tokens > kStreamLimit)) {
+            if (auto b = sweep_prompt(r, t0, r.n_tokens); !b.ok()) return b;
+            if (t0 < r.n_tokens) return {};  // cancelled within a sweep, stale until position zero
+            continue;
+        }
+        if (followup && t0) {
+            if (at - archive_.cold >= 2 * kHkvRecent)
+                if (auto b = archive_pack(at); !b.ok()) return b;
+            if (auto b = kv_back(at + n); !b.ok()) return b;
+        }
         if (n > kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, followup ? &archive_ : nullptr);
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
@@ -59,16 +82,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             ++windows;
         }
         if (archive_.scores && n <= kRows && at + n >= kHkvArchiveMin) {
-            archive_.observed = at == archive_.observed_at ? std::max(1, archive_.observed) : 1;
+            archive_.observed = archive_.pending ? n : (at == archive_.observed_at ? std::max(1, archive_.observed) : 1);
             archive_.observed_at = at + n;
         }
         t0 += n;
+        if (followup && archive_.pending && t0 == anchor && t0 < r.n_tokens)
+            if (auto b = archive_pack(r.pos + t0); !b.ok()) return b;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+    // A long continuation can introduce a second topic after the first
+    // selection. Let the final committed chunk condition the next decode.
+    if (followup && r.n_tokens > kHkvProbeRows) archive_.pending = true;
     stale_ = false;
     return {};
 }
@@ -146,6 +174,8 @@ void Session::images_done() { m_.encoder().release(); }
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
     if (stale_ && pos > 0) return stale();
+    if (archive_.streaming && (pos < 0 || pos > (int64_t) hist_.size()))
+        return {model::Status::Refused, "museglimmer: hkv-stream requires a contiguous image prefix"};
     if (n_rows < 1) return {model::Status::Error, "museglimmer: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (auto b = archive_expand(pos); !b.ok()) return b;
@@ -158,13 +188,23 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        if (archive_.streaming && at >= kHkvArchiveMin) {
+            if (!archive_.cold)
+                if (auto b = archive_pack(at); !b.ok()) return b;
+            if (auto b = start_turn(at); !b.ok()) return b;
+            if (auto b = kv_back(at + n); !b.ok()) return b;
+        }
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
-            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);
+            else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, archive_.streaming ? &archive_ : nullptr);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+        if (archive_.streaming && at + n >= kHkvArchiveMin) {
+            archive_.observed = std::min(n, kHkvProbeRows);
+            archive_.observed_at = at + n;
+        }
         hist_.insert(hist_.end(), (size_t) n, g_.image_token);
         t0 += n;
     }

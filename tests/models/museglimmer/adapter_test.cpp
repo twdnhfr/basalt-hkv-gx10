@@ -40,11 +40,12 @@ int main(int argc, char** argv) {
     const program::GpuModes m = a->gpu_modes();
     check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
     const model::KvFormats kf = a->kv_formats();
-    check(kf.size() == 6 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
+    check(kf.size() == 7 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
               std::strcmp(kf[2].name, "int8") == 0 && std::strcmp(kf[3].name, "nvfp4") == 0 &&
               std::strcmp(kf[4].name, "hkv") == 0 && kf[4].experimental &&
-              std::strcmp(kf[5].name, "hkv-nvme") == 0 && kf[5].experimental,
-          "fp16 by default, fp8, int8, nvfp4 or experimental hkv and hkv-nvme on --kv");
+              std::strcmp(kf[5].name, "hkv-nvme") == 0 && kf[5].experimental &&
+              std::strcmp(kf[6].name, "hkv-stream") == 0 && kf[6].experimental,
+          "fp16 by default and three experimental HKV readers");
     const model::TokenNames n = a->token_names();
     check(n.eos.size() == 2 && n.eos[0] == "<|eot|>" && n.eos[1] == "<|end_of_text|>", "a reply ends on <|eot|>, not <|eom|>");
     check(n.turn == "<|start|>" && n.reply_role == "assistant" && n.system_role == "system", "the Atem turn and roles");
@@ -65,6 +66,15 @@ int main(int argc, char** argv) {
         check(a->finish_flags(o).has_value(), "packed archive refuses a second slot");
         o.batch = 1;
         check(!a->finish_flags(o).has_value(), "packed archive takes a single slot");
+        o.kv = "hkv-stream";
+        o.lossy.clear();
+        check(!a->finish_flags(o).has_value() && o.lossy.size() == 1, "streamed reader is opt-in and lossy");
+        o.batch = 2;
+        check(a->finish_flags(o).has_value(), "streamed archive refuses a second slot");
+        o.batch = 1;
+        o.kv_floor = 1024;
+        check(a->finish_flags(o).has_value(), "streamed archive refuses a fixed pool");
+        o.kv_floor = 0;
         o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
