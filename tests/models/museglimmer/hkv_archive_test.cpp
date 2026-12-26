@@ -276,6 +276,23 @@ int main(int argc, char** argv) try {
     check(archive.read == same_read && archive.written == written, "an identical question caused archive I/O");
     archive.refresh(layers, 65536, nullptr);
     verify(gold, pool.p, archive, 65536);
+    // A late match must outrank equal-length boilerplate across the whole
+    // document, even with no useful probe scores.
+    std::fill(history.begin(), history.end(), 0);
+    const int32_t phrase[] = {101, 102, 103, 201, 202, 203};
+    for (int p = 0; p < archive.cold / page; ++p) std::copy_n(phrase, 3, history.begin() + p * page);
+    int target = (int) (archive.cold / page) - 2;
+    const auto& active = archive.active.front();
+    while (target > 0 && std::find(active.begin(), active.end(), target) != active.end()) --target;
+    check(target > mg::Archive::overlay, "no unused late page");
+    std::copy_n(phrase + 3, 3, history.begin() + target * page + 16);
+    std::copy_n(phrase, 6, history.end() - 6);
+    archive.question_at = (int64_t) history.size() - 6;
+    archive.begin_turn(layers, history, nullptr);
+    archive.finish_turn(layers, 65536, nullptr, history);
+    for (const auto& ids : archive.active)
+        check(std::find(ids.begin(), ids.end(), target) != ids.end(), "boilerplate displaced the trigger");
+    verify(gold, pool.p, archive, 65536);
     apply(65536, N + T, NQ);
     archive.expand(layers, N + T, nullptr);
     ck(cudaMemcpy(copy.data(), pool.p, copy.size(), cudaMemcpyDeviceToHost));

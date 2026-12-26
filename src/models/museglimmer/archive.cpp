@@ -22,6 +22,7 @@ constexpr int kSlab = 128 * kPageBytes;
 constexpr int kKeep = Archive::retained / kHkvPage;
 constexpr int kSink = kHkvSink / kHkvPage;
 constexpr int kSwap = 16;
+constexpr int kTriggerHits = kSwap / 3;  // a match and both neighboring pages
 constexpr int kInterval = 128;
 static_assert(kPageBytes % 4096 == 0);
 static_assert((kHkvArchiveMin - kHkvRecent) / kHkvPage > kKeep);
@@ -147,6 +148,11 @@ std::vector<int> anchors(const std::vector<int32_t>& history, int pages) {
     return ids;
 }
 
+// Three Muse vocabulary IDs fit in a word.
+uint64_t triple(const int32_t* q) {
+    return (uint64_t) q[0] << 42 | (uint64_t) q[1] << 21 | (uint32_t) q[2];
+}
+
 // Long verbatim spans (identifiers, names, quotations) can be invisible in
 // coordinate-wise bounds. Consult only the tokens already committed. Include
 // adjacent pages so a match that straddles a page boundary has both halves.
@@ -156,24 +162,33 @@ std::vector<int> matches(const std::vector<int32_t>& history, int cold, int64_t 
     if (!question || (int64_t) history.size() < pos) return {};
     const int first = std::max({cold, (int) question, (int) pos - 128});
     if (pos < first + 3) return {};
-    const auto pair = [&](int i) { return ((uint64_t) (uint32_t) history[i - 1] << 32) | (uint32_t) history[i]; };
+    const auto phrase = [&](int i) { return triple(history.data() + i - 2); };
     std::unordered_map<uint64_t, std::vector<int>> ends;
     for (int i = first + 2; i < pos; ++i) {
-        auto& v = ends[pair(i)];
+        auto& v = ends[phrase(i)];
         if (v.size() < 8) v.push_back(i);
     }
+    constexpr int max_span = 24;
+    const auto trigger = phrase((int) pos - 1);
+    std::vector<int> triggered;
     const int pages = cold / kHkvPage;
     std::vector<int> lengths(pages);
     for (int i = 2; i < cold; ++i) {
-        const auto it = ends.find(pair(i));
+        const auto key = phrase(i);
+        const auto it = ends.find(key);
         if (it == ends.end()) continue;
+        if (key == trigger && triggered.size() <= kTriggerHits) triggered.push_back(i / kHkvPage);
         int& best = lengths[i / kHkvPage];
         for (int j : it->second) {
-            int n = 2;
-            while (n <= i && j - n >= first && n < 24 && history[i - n] == history[j - n]) ++n;
+            int n = 3;
+            while (n <= i && j - n >= first && n < max_span && history[i - n] == history[j - n]) ++n;
             best = std::max(best, n);
         }
     }
+    // Keep the phrase that caused the lookup ahead of longer boilerplate
+    // and ties sorted by document position.
+    if (triggered.size() <= kTriggerHits)
+        for (int p : triggered) lengths[p] = max_span + 1;
     std::vector<int> pages_hit;
     for (int i = 0; i < pages; ++i)
         if (lengths[i] >= 3) pages_hit.push_back(i);
@@ -622,9 +637,6 @@ int Archive::first_anchor(const std::vector<int32_t>& history, const int32_t* to
     if (n < 3 || (int64_t) history.size() < cold) return n;
     // Load plausible matches before later rows resolve the ambiguity. The
     // phrase and both neighbors of every hit must fit one refresh budget.
-    const auto triple = [](const int32_t* q) {
-        return (uint64_t) q[0] << 42 | (uint64_t) q[1] << 21 | (uint32_t) q[2];
-    };
     std::unordered_map<uint64_t, int> freq;
     for (int i = 0; i <= n - 3; ++i) freq.emplace(triple(tokens + i), 0);
     for (int i = 0; i <= cold - 3; ++i) {
@@ -633,7 +645,7 @@ int Archive::first_anchor(const std::vector<int32_t>& history, const int32_t* to
     }
     for (int i = 0; i <= n - 3; ++i) {
         const int count = freq.at(triple(tokens + i));
-        if (count && 3 * count <= kSwap) return i + 3;
+        if (count && count <= kTriggerHits) return i + 3;
     }
     return n;
 }
