@@ -53,6 +53,12 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
     int sweeps = 0;
     int observed = archive_.observed_at == r.pos + start ? archive_.observed : 0;
     try {
+        std::vector<int64_t> stops;
+        for (int64_t stop = limit; stop > r.pos + start;) {
+            stops.push_back(stop);
+            stop = sweep_begin(r.pos + start, stop, stride, tap_from, bytes);
+            if (stop == stops.back()) throw std::runtime_error("insufficient layer workspace");
+        }
         // Release the dense prefix before allocating the layer workspace.
         // Its final selection is only needed after the last sweep.
         if (!archive_.cold) {
@@ -61,15 +67,14 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
         }
         const uint64_t resident = pooled_[0].backing();
         Scratch scratch(bytes);
-        float* x = reinterpret_cast<float*>(scratch.bytes + limit * kHkvCellBytes);
-        float* taps = tap_rows ? x + (int64_t) reserved * stride : nullptr;
         auto views = caches_;
-        while (start < end) {
+        while (!stops.empty()) {
             const int64_t pos = r.pos + start;
-            int64_t stop = std::min(limit, (pos / tile + 1) * tile);
-            // Each sweep can carry one A16 window in the decode scratch.
-            if (kChunk - pos % kChunk <= kRows) stop = std::min(stop, (pos / kChunk + 1) * kChunk);
+            const int64_t stop = stops.back();
+            stops.pop_back();
             const int n = (int) (stop - pos);
+            float* x = reinterpret_cast<float*>(scratch.bytes + stop * kHkvCellBytes);
+            float* taps = stop > tap_from ? x + (int64_t) n * stride : nullptr;
             const int last = std::min(n, (int) ((stop - 1) % kChunk) + 1);
             // The decode path updates the first probe and leaves the rest
             // of the preceding prompt chunk's observations in place.

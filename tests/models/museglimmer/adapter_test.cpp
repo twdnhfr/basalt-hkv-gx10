@@ -3,6 +3,7 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -28,9 +29,41 @@ void check(bool ok, const char* what) {
     }
 }
 
+void sweep_limits() {
+    constexpr int width = 6656;
+    for (int first : {65536, 65537, 67577}) {
+        for (int64_t limit : {67584, 67591, 75783, 131071, 262144, 1048063, 1048576}) {
+            for (int ring : {0, 2112}) {
+                const int64_t tap = ring ? std::max<int64_t>(first, (limit - ring) / mg::kChunk * mg::kChunk) : limit;
+                const int rows = std::min(mg::sweep_rows(limit), (int) (limit - first));
+                const uint64_t bytes = mg::sweep_bytes(limit, rows, width, std::min<int64_t>(rows, limit - tap));
+                int passes = 0;
+                for (int64_t end = limit; end > first;) {
+                    const int64_t at = mg::sweep_begin(first, end, width, tap, bytes);
+                    check(at >= first && at < end && (at == first || at % mg::kChunk == 0), "invalid tile boundary");
+                    if (at >= end || at < first) return;
+                    const int64_t taps = std::max<int64_t>(0, end - std::max(at, tap));
+                    check(mg::sweep_bytes(end, (int) (end - at), width, taps) <= bytes, "tile exceeds its budget");
+                    int windows = 0;
+                    for (int64_t p = at; p < end;) {
+                        const int64_t next = std::min(end, (p / mg::kChunk + 1) * mg::kChunk);
+                        windows += next - p <= mg::kRows;
+                        p = next;
+                    }
+                    check(windows <= 1, "two short windows shared the decode scratch");
+                    end = at;
+                    ++passes;
+                }
+                if (limit == 1048063) check(passes <= 16, "unused layer workspace caused more reads");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    sweep_limits();
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     check(a != nullptr, "make_adapter() returns an adapter");
     if (!a) return 1;

@@ -32,12 +32,26 @@ inline int64_t pool_positions(KvType kv, int64_t context) {
     return kv == KvType::HkvStream ? std::min<int64_t>(context, kStreamLimit) : context;
 }
 inline int sweep_rows(int64_t length) {
-    // At most 32 passes over a prompt up to 768 Ki tokens. Longer inputs
-    // cap the number of residual rows rather than growing addressable KV.
+    // Budget the residual rows alongside a complete final layer.
     return kChunk * std::clamp((int) ((length + 32767) / 32768), 1, 24);
 }
 inline uint64_t sweep_bytes(int64_t length, int rows, int width, int64_t tap_rows) {
     return (uint64_t) length * kHkvCellBytes + (uint64_t) (rows + tap_rows) * width * sizeof(float);
+}
+// Pack the most expensive (latest) sweep first. Earlier sweeps can reuse
+// space for cells not yet created and draft taps they no longer need.
+inline int64_t sweep_begin(int64_t first, int64_t stop, int width, int64_t tap_from, uint64_t budget) {
+    bool window = false;  // the decode scratch carries at most one short A16 piece
+    int64_t begin = stop;
+    while (begin > first) {
+        const int64_t at = std::max(first, (begin - 1) / kChunk * kChunk);
+        const bool tiny = begin - at <= kRows;
+        const int64_t taps = std::max<int64_t>(0, stop - std::max(at, tap_from));
+        if ((tiny && window) || sweep_bytes(stop, (int) (stop - at), width, taps) > budget) break;
+        window |= tiny;
+        begin = at;
+    }
+    return begin;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;

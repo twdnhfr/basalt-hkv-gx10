@@ -57,7 +57,7 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --kv hkv --max-context 1048576 --spec
 [layer-wise prefill](https://github.com/ashhart/HKV/blob/d710a7cc35360f8bf12a35a313c41e9d834de11a/palimpsest/mlx_x0/engine.py#L1603-L1610)
 to Muse's alternating local and global layers. The first 65,536 positions can run densely in the regular
 pool. Its global mapping covers at most 67,584 positions, including space for a transition chunk. Longer
-prompts use a series of tiles, each containing up to 24 consecutive 2,048-token chunks.
+prompts use tiles of consecutive chunks on the original 2,048-token grid.
 
 For each tile the reader stages the chronological FP16 cache of one global layer. It runs the preceding
 local layers and that global layer over each chunk, saves the new complete pages and advances to the
@@ -65,8 +65,10 @@ next group. Residuals stay in FP32 across groups. Only the last chunks that can 
 need draft accumulators. A short piece still uses the regular A16 window. The final selection probes the
 actual keys of each layer before the staging buffer is released.
 
-The scratch allocation is `length × 1,024 + (tile rows + draft rows) × embedding width × 4` bytes in
-addition to the compact pool and persistent index. Each tile reads the older prefix again from the SSD.
+The scratch allocation is `length × 1,024 + (budgeted rows + draft rows) × embedding width × 4` bytes
+in addition to the compact pool and persistent index. The final layer budget allows up to 49,152 residual
+rows. Tiles are planned from the end and executed in chronological order. Earlier tiles can put more
+rows in the space reserved for future KV cells. Each tile reads the older prefix again from the SSD.
 The SSD traffic can greatly exceed the file size. The temporary file still needs up to 13 GiB, and
 neither memory nor computation stays constant as the context grows.
 
