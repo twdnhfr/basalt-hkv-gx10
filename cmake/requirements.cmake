@@ -5,11 +5,11 @@
 #   basalt_check_host_compiler()   after project(): the C++ compiler
 #
 # The oldest CUDA a build takes is the one the release archives are built with: CUDA_VERSION in
-# .github/workflows/release.yml, read here so the two cannot drift. nvcc names its version as major.minor, so that is
+# .github/basalt/workflows/release.yml, read here so the two cannot drift. nvcc names its version as major.minor, so that is
 # what is compared.
 
 set(_basalt_cuda_url "https://developer.nvidia.com/cuda-downloads")
-get_filename_component(_basalt_release_yml "${CMAKE_CURRENT_LIST_DIR}/../.github/workflows/release.yml" ABSOLUTE)
+get_filename_component(_basalt_release_yml "${CMAKE_CURRENT_LIST_DIR}/../.github/basalt/workflows/release.yml" ABSOLUTE)
 
 # the arguments joined: one line of text
 function(_basalt_requirement_failed)

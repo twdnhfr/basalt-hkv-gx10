@@ -1,4 +1,18 @@
-# Contributing to Basalt
+# Contributing to Basalt HKV
+
+This fork tracks the Muse Glimmer port of [HorizonKV](docs/architecture/muse-hkv.md) on Basalt v0.10.0.
+Start with the [native checks](README.md#check-the-port) and the [retrieval cases](tests/models/museglimmer/retrieval).
+For page selection changes, run a long prompt with an active archive. Compare against full FP16 attention with the
+same input IDs and document the decode window schedule. Check both memory readers and a second turn.
+
+Use synthetic examples. Remove personal data, local paths and credentials from logs before sharing them.
+Keep model packs and conversation caches outside the repository.
+
+The guidelines below come from upstream Basalt. Its infrastructure, community submissions and sponsorship
+instructions refer to the [upstream project](https://github.com/jesdga95/basalt). This fork provides an optional
+manual CI run for Linux, with no automatic releases, review bots or benchmark uploads.
+
+## Upstream guidelines
 
 Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
 

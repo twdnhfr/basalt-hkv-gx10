@@ -1,5 +1,8 @@
 # Community benchmark auto-merge and /review
 
+These are upstream Basalt workflows. This fork keeps them as inactive examples in
+[`.github/basalt/workflows`](../../.github/basalt/workflows) for the corresponding tests.
+
 Two workflows (community auto-merge and the `/review` comment) call OpenAI-compatible models through `tools/llm_review.py` (urllib, no dependencies).
 
 ## Community auto-merge

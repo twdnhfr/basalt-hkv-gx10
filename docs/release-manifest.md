@@ -1,5 +1,8 @@
 # Release manifest
 
+This page describes upstream Basalt binaries and their signing key. Basalt HKV ships source.
+Its copy of the upstream release workflow is inactive.
+
 Every release carries `release.json`, a manifest of what was built, and `release.json.minisig`, its [minisign](https://jedisct1.github.io/minisign/)
 signature. A script or program that downloads Basalt can check the signature first and the SHA-256 of each archive
 against the manifest second, so a file that was swapped on the release page or in transit is refused.
@@ -25,7 +28,7 @@ against the manifest second, so a file that was swapped on the release page or i
 - `min_driver` is the lowest NVIDIA driver release (the major number, as in 580.xx) the archives run on; it is the number in `data/min-driver.txt`.
 - `assets` has one entry per archive attached to the release, the manifest and signature excluded. `size` is in bytes. `cuda_version` is the CUDA toolkit that archive was built with, written by its build job from the build matrix.
 
-`tools/release_manifest.py` writes the file from the folder of archives; `.github/workflows/release.yml` runs it and signs the result.
+`tools/release_manifest.py` writes the file from the folder of archives; `.github/basalt/workflows/release.yml` runs it and signs the result.
 
 ## Signature
 

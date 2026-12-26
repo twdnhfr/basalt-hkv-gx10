@@ -380,7 +380,7 @@ class Mode(unittest.TestCase):
 
 class Workflows(unittest.TestCase):
     def text(self, name):
-        return (ROOT / ".github/workflows" / name).read_text()
+        return (ROOT / ".github/basalt/workflows" / name).read_text()
 
     def test_model_step_runs_only_after_a_passing_gate(self):
         t = self.text("community-review.yml")

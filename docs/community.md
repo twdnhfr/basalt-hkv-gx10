@@ -1,5 +1,8 @@
 # Community runs
 
+This page describes the [upstream Basalt project](https://github.com/jesdga95/basalt).
+Community uploads are disabled in Basalt HKV.
+
 [basaltllm.com/community](https://basaltllm.com/community/) lists benchmark runs submitted by users, all taken with the same preset so the rows compare. Each run is one file, `docs/community/runs/<model>/<id>.json`, and the preset all of them share is `docs/community/preset.json`. When a run lands on `main`, an action copies the files into the table the page reads, so a merged run shows up within minutes.
 
 ## Add your run

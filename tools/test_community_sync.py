@@ -176,7 +176,7 @@ class Main(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    text = (ROOT / ".github/workflows/community-sync.yml").read_text()
+    text = (ROOT / ".github/basalt/workflows/community-sync.yml").read_text()
 
     def test_triggers(self):
         self.assertRegex(self.text, r"push:\s+branches: \[main\]\s+paths:\s+- \"docs/community/runs/\*\*\"\s+- \"docs/community/preset.json\"")
