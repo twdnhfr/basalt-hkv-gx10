@@ -5,7 +5,7 @@ Review Basalt's [API documentation](docs/api.md) before allowing clients to conn
 
 ## KV archives and logs
 
-Treat cached keys and values as sensitive model state. The NVMe reader uses a Linux anonymous temporary
+Treat cached keys and values as sensitive model state. Each NVMe reader uses a Linux anonymous temporary
 file with owner-only permissions. Set `TMPDIR` to a private directory on a trusted local SSD before
 starting the server. Direct I/O provides no encryption. Closing the file releases it without guaranteeing
 secure erasure. Other Basalt features can keep their own logs and conversation caches.

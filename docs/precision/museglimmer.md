@@ -23,6 +23,18 @@ The weight and accuracy figures below describe the upstream release pack. The
   The experimental HKV readers use single-GPU, window-dependent page selection. Identical output across different
   window schedules has not been established for these readers.
 
+## Streamed KV
+
+The [streamed reader](../architecture/muse-hkv.md#streamed-text-ingest) stores the same FP16 keys and values
+as `hkv-nvme`. A fresh text prompt uses the original chunk boundaries, activation formats and full global
+attention. The native stream test compares every saved global cell and the first logit vector against
+`hkv-nvme`, including a short A16 tail. That reference already uses sparse attention during generation.
+
+When resuming an archived prefix, attention during the new prompt can exclude earlier pages. Query scores
+from box endpoints and midpoints guide that choice. Neither channel guarantees recall. A missed page can
+change the new hidden states even if a later refresh retrieves it. The short quality suite runs below the
+65,536-position threshold. Evaluate cached questions separately and use `fp16` for full attention.
+
 ## Weights
 
 | Tensors | Stored as | From the release |

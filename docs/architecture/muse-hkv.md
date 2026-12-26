@@ -8,8 +8,8 @@ dependency or trained admission gate.
 
 ## Running
 
-Build the Muse-only target with the [standard build](../building.md). The two opt-in cache modes use the same
-model pack. The server marks both modes as lossy.
+Build the Muse-only target with the [standard build](../building.md). All three opt-in cache modes use the
+same model pack. The server marks them as lossy.
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=museglimmer -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
@@ -24,6 +24,8 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --kv hkv --max-context 1048576 --spec
   It requires one slot, `--kv-pool on`, CUDA virtual memory management and a filesystem supporting private
   unbuffered temporary files. Set `TMPDIR` to a private directory on the intended local SSD. The file is released
   when the archive closes. A new prompt can require enough memory to restore all FP16 cells.
+* `--kv hkv-stream` uses the same disk requirements. For long text prompts it stages one global layer
+  at a time. It keeps the file open during follow-up questions about the live prefix.
 
 ## Data flow
 
@@ -43,15 +45,57 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --kv hkv --max-context 1048576 --spec
    Up to 16 pages per layer can change. Keeping the highest upper bounds is a heuristic. There is no guarantee
    that every true maximum is kept. A different window size or a different number of accepted draft tokens can
    change which root query is observed. Compare identical window schedules when testing reader parity.
-5. The RAM reader resolves positions from the table inside the existing tensor-core tile load. The SSD reader
+5. The RAM reader resolves positions from the table inside the existing tensor-core tile load. The SSD readers
    physically places the selected cells in the same order, rebases only the global positions and the global
    draft tree, and unmaps the unused extent. Both views keep the same reduction order on the same pages.
-   A follow-up prompt restores the original archived cells before dense attention. This cannot undo differences
+   With `hkv` and `hkv-nvme`, a follow-up prompt restores dense attention. This cannot undo differences
    in tokens or hidden states already produced by sparse decoding.
+
+## Streamed text ingest
+
+`hkv-stream` adapts HorizonKV 0.2.1's
+[layer-wise prefill](https://github.com/ashhart/HKV/blob/d710a7cc35360f8bf12a35a313c41e9d834de11a/palimpsest/mlx_x0/engine.py#L1603-L1610)
+to Muse's alternating local and global layers. The first 65,536 positions can run densely in the regular
+pool. Its global mapping covers at most 67,584 positions, including space for a transition chunk. Longer
+prompts use a series of tiles, each containing up to 24 consecutive 2,048-token chunks.
+
+For each tile the reader stages the chronological FP16 cache of one global layer. It runs the preceding
+local layers and that global layer over each chunk, saves the new complete pages and advances to the
+next group. Residuals stay in FP32 across groups. Only the last chunks that can reach the DFlash ring
+need draft accumulators. A short piece still uses the regular A16 window. The final selection probes the
+actual keys of each layer before the staging buffer is released.
+
+The scratch allocation is `length × 1,024 + (tile rows + draft rows) × embedding width × 4` bytes in
+addition to the compact pool and persistent index. Each tile reads the older prefix again from the SSD.
+The SSD traffic can greatly exceed the file size. The temporary file still needs up to 13 GiB, and
+neither memory nor computation stays constant as the context grows.
+
+## Resuming a question
+
+The [shared-prefix idea](https://github.com/ashhart/HKV/blob/d710a7cc35360f8bf12a35a313c41e9d834de11a/palimpsest/mlx_x0/qwen4_hkv.py#L393-L451)
+is implemented inside a single session. Each global layer keeps 384 pages chosen from the sealed text
+alone, plus a recent contiguous suffix. The previous branch's 128 question-specific pages are hidden
+from the incoming rows. A three-token phrase can trigger retrieval as soon as its matches and their
+neighbors fit within a single refresh budget. Otherwise the reader waits for up to 64 committed rows,
+processed in windows of at most 16. A longer question gets a final selection at its decode boundary.
+
+Up to 32 question-specific slots can hold matching phrases and neighboring pages. The remaining
+slots are divided between the direction-dependent endpoint score and the midpoint score of the
+existing FP16 boxes. This adapts the
+[two-channel ranking](https://github.com/ashhart/HKV/blob/d710a7cc35360f8bf12a35a313c41e9d834de11a/palimpsest/mlx_x0/l4_archive.py#L704-L808).
+Both channels use the same observations and scoring buffer. The CUDA implementation uses heuristic
+ranking without a floating-point rounding guarantee. Pages already in the pool can be copied locally.
+Only missing pages require file reads. The regular decode refresh changes at most 16 slots per layer.
+
+Rewinding into a sealed region reloads a short suffix. A rewind below the threshold can restore the
+requested prefix densely. Explicit conversation export and import move one layer at a time through
+device scratch, while the host image still holds all saved global cells. The private file closes on
+reset. This reader provides no durable prompt cache across process restarts. Long inputs containing
+image embeddings can use compact attention even on their first read.
 
 ## Memory and accuracy
 
-Both modes require space for full FP16 prefill. The global cells cost 13 KiB per position across the 13 layers,
+`hkv` and `hkv-nvme` require space for full FP16 prefill. The global cells cost 13 KiB per position across the 13 layers,
 up to 13 GiB per slot. Approximately 36,864 positions are active just after selection, about 468 MiB of global
 cells, plus any partially filled page. The pool can retain a little more to cover the next rollover. Each slot
 also reserves its own index, observation rows and scoring scratch. At a 1,048,576-token limit these take
@@ -69,10 +113,12 @@ retrieval. Compare the same input IDs and output limit, particularly when a resp
 cmake --build build --parallel 8 --target museglimmer_hkv_parity museglimmer_hkv_archive_test museglimmer_hkv_session_test
 BASALT_MUSEGLIMMER_PACK="$MODEL" ctest --test-dir build -R '^museglimmer_hkv_' --output-on-failure
 build/museglimmer_hkv_parity --bench-pooled
+build/museglimmer_hkv_archive_test --bench
 ```
 
 The parity test compares the indirect reader with a materialized view and double-precision masked attention.
 The archive test checks page scores, direct I/O, a rolling continuation and byte-exact restoration.
-The model tests check released pool bytes, a second turn, slot reuse and batch versus solo logits. Check that
-all hardware tests actually ran. The microbenchmark reuses one layer's data and reports effective logical KV
+The model tests check released pool bytes, a second turn, slot reuse and batch versus solo logits. The
+stream test also compares FP16 cells and first logits, then checks long branches and conversation import.
+Check that all hardware tests actually ran. The microbenchmarks reuse one layer's data and report effective logical
 bandwidth. Whole-model throughput also depends on the MLP, speculative acceptance and prompt length.
