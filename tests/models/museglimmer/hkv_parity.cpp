@@ -57,7 +57,7 @@ struct Error {
     }
 };
 
-void run(int n, int rows, bool perf, bool pooled = false) {
+void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, int ring = 0) {
     const int stride = pooled ? 13 * 2 * K * D : K * D + (perf ? 0 : 16);
     const int offset = perf ? 0 : 8;
     const int cols = H * D;
@@ -65,7 +65,24 @@ void run(int n, int rows, bool perf, bool pooled = false) {
     std::normal_distribution<float> norm;
     std::vector<float> q(rows * cols), gate(q.size());
     std::vector<int> pos(rows);
-    for (int r = 0; r < rows; ++r) pos[r] = n - rows + r;
+    const int root = n - rows;
+    std::vector<int> tree(rows * mg::kTreeSlots, -1);
+    for (int r = 0; r < rows; ++r) {
+        pos[r] = root + r;
+        if (branch) {
+            // Siblings share the position but occupy different cells.
+            int* path = tree.data() + r * mg::kTreeSlots;
+            path[0] = root;
+            pos[r] = root;
+            for (int j = r; j; j = (j - 1) / 2) ++pos[r];
+            int j = r;
+            for (int i = 1 + pos[r] - root; i >= 1; --i) {
+                path[i] = root + j;
+                j = (j - 1) / 2;
+            }
+        }
+    }
+    Device<int> dt(tree);
     for (float& x : q) x = 0.125f * norm(rng);
     for (float& x : gate) x = norm(rng);
     Device<float> dq(q), dg(gate), scratch(mg::attn_scratch_floats(rows, H, D));
@@ -109,8 +126,9 @@ void run(int n, int rows, bool perf, bool pooled = false) {
 
     mg::Attn a;
     a.q = dq.p, a.gate = dg.p, a.ld_gate = cols, a.pos = dp.p;
-    a.sh = {H, K, D, 0, 0};
-    a.kv.c[0] = {dk.p + offset, pooled ? dk.p + K * D : dv.p + offset, n, stride * 2, stride * 2, db.p};
+    a.sh = {H, K, D, 0, ring ? 2048 : 0};
+    a.tree = branch ? dt.p : nullptr;
+    a.kv.c[0] = {dk.p + offset, pooled ? dk.p + K * D : dv.p + offset, ring ? ring : n, stride * 2, stride * 2, db.p};
     a.max_keys = n;
     a.scratch = scratch.p;
     a.act = out.p;
@@ -151,7 +169,8 @@ void run(int n, int rows, bool perf, bool pooled = false) {
             ck(cudaEventElapsedTime(&ms, begin, end));
             const double us = ms * 1.e3 / times;
             const double bytes = (double) (sparse ? active : total) * 4 * D;
-            std::printf("%s n=%d rows=%d us=%.2f effective_KV_GBs=%.2f\n", sparse ? "hkv" : "full", n, rows, us, bytes / (1.e3 * us));
+            std::printf("%s%s n=%d rows=%d us=%.2f effective_KV_GBs=%.2f\n", branch ? "tree " : "",
+                        sparse ? "hkv" : "full", n, rows, us, bytes / (1.e3 * us));
         };
         bench(false); bench(true); bench(true); bench(false);
         ck(cudaEventDestroy(begin));
@@ -177,6 +196,7 @@ void run(int n, int rows, bool perf, bool pooled = false) {
     for (int r = 0; r < rows; ++r) {
         mg::Attn one = a;
         one.pos += r;
+        if (one.tree) one.tree += r * mg::kTreeSlots;
         one.q += r * cols;
         one.gate += r * cols;
         mg::attn_decode(one, 1, nullptr);
@@ -198,16 +218,17 @@ void run(int n, int rows, bool perf, bool pooled = false) {
         check(!std::memcmp(mixed.data(), selected.data(), mid * 2) &&
               !std::memcmp(mixed.data() + mid, dense.data() + mid, (selected.size() - mid) * 2),
               "two slots can use different maps in the same window");
-        std::vector<int> tree(rows * mg::kTreeSlots);
-        for (int r = 0; r < rows; ++r) {
-            tree[r * mg::kTreeSlots] = pos.front();
-            for (int j = 0; j <= r; ++j) tree[r * mg::kTreeSlots + 1 + j] = pos[j];
+        if (!branch) {
+            for (int r = 0; r < rows; ++r) {
+                tree[r * mg::kTreeSlots] = pos.front();
+                for (int j = 0; j <= r; ++j) tree[r * mg::kTreeSlots + 1 + j] = pos[j];
+            }
+            dt.put(tree);
+            mg::Attn chain = a;
+            chain.tree = dt.p;
+            mg::attn_decode(chain, rows, nullptr);
+            check(std::memcmp(out.get().data(), selected.data(), selected.size() * 2) == 0, "tree maps the hot tail only");
         }
-        Device<int> dt(tree);
-        mg::Attn chain = a;
-        chain.tree = dt.p;
-        mg::attn_decode(chain, rows, nullptr);
-        check(std::memcmp(out.get().data(), selected.data(), selected.size() * 2) == 0, "tree maps the hot tail only");
     }
     // The corresponding physical working set, in the same order as the page table.
     if (prefix) {
@@ -225,31 +246,42 @@ void run(int n, int rows, bool perf, bool pooled = false) {
         physical.kv.c[0] = {kp.p, vp.p, n - shift};
         physical.pos = pp.p;
         physical.max_keys -= shift;
+        if (branch) {
+            auto compact = tree;
+            for (int& x : compact)
+                if (x >= 0) x -= shift;
+            dt.put(compact);
+        }
         mg::attn_decode(physical, rows, nullptr);
         check(!std::memcmp(out.get().data(), selected.data(), selected.size() * 2),
               "RAM view and physical page-in give identical BF16 results");
     }
     Error reference, change, baseline;
     const int r = rows - 1;
+    const int lo = ring ? std::max(0, pos[r] - 2047) : 0;
+    const auto source = [&](int i) {
+        const int physical = branch && i >= root ? tree[r * mg::kTreeSlots + i - root + 1] : i;
+        return ring ? physical % ring : physical;
+    };
     for (int h = 0; h < H; ++h) {
         const int group = h / (H / K);
         const int at = (r * H + h) * D;
         std::vector<double> logits(n);
         double mx = -INFINITY;
-        for (int i = 0; i < n; ++i) {
+        for (int i = lo; i <= pos[r]; ++i) {
             double dot = 0.;
             for (int d = 0; d < D; ++d)
-                dot += (double) q[at + d] * __half2float(k[i * stride + offset + group * D + d]);
+                dot += (double) q[at + d] * __half2float(k[source(i) * stride + offset + group * D + d]);
             mx = std::max(mx, logits[i] = dot);
         }
         double sum = 0., all = 0., val[D] = {}, full[D] = {};
-        for (int i = 0; i < n; ++i) {
+        for (int i = lo; i <= pos[r]; ++i) {
             const bool use = kept(i);
             const double weight = std::exp(logits[i] - mx);
             if (use) sum += weight;
             all += weight;
             for (int d = 0; d < D; ++d) {
-                const double x = weight * __half2float(v[i * stride + offset + group * D + d]);
+                const double x = weight * __half2float(v[source(i) * stride + offset + group * D + d]);
                 full[d] += x;
                 if (use) val[d] += x;
             }
@@ -264,6 +296,10 @@ void run(int n, int rows, bool perf, bool pooled = false) {
     reference.print("routed vs masked CPU");
     baseline.print("full vs dense CPU");
     change.print("routed vs full");
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < selected.size() * 2; ++i)
+        hash = (hash ^ reinterpret_cast<const uint8_t*>(selected.data())[i]) * 1099511628211ull;
+    std::printf("decode n=%d branch=%d ring=%d bits=%016llx\n", n, (int) branch, ring, (unsigned long long) hash);
     check(std::isfinite(reference.rms()) && reference.rms() < .004 && baseline.rms() < .004, "BF16 output vs double reference");
     if (!prefix)
         check(std::memcmp(dense.data(), selected.data(), selected.size() * 2) == 0, "exact fallback matches the original kernel");
@@ -276,12 +312,17 @@ int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     const bool pooled = argc == 2 && std::strcmp(argv[1], "--bench-pooled") == 0;
-    if (pooled || (argc == 2 && std::strcmp(argv[1], "--bench") == 0)) {
+    if (argc == 2 && std::strcmp(argv[1], "--bench-tree") == 0) {
+        run(131072, 16, true, true, true);
+    } else if (pooled || (argc == 2 && std::strcmp(argv[1], "--bench") == 0)) {
         for (int n : {32768, 131072, 262144, 524288, 1048576})
             for (int rows : {1, 8, 16}) run(n, rows, true, pooled);
     } else {
         run(32768, 4, false);
         run(131137, 5, false);
+        run(95, 16, false, false, true);
+        run(4143, 16, false, false, true, 4128);
+        run(65583, 16, false, false, true);
     }
     return failures ? 1 : 0;
 }

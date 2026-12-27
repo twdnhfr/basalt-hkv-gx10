@@ -35,7 +35,7 @@ void ck(cudaError_t e) {
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
-void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
+void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std, bool bench = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -68,12 +68,33 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
+    if (bench) {
+        cudaEvent_t start, end;
+        ck(cudaEventCreate(&start));
+        ck(cudaEventCreate(&end));
+        constexpr int reps = 20;
+        ck(cudaEventRecord(start));
+        for (int i = 0; i < reps; ++i) mg::attn_prompt(a, rows, nullptr);
+        ck(cudaEventRecord(end));
+        ck(cudaEventSynchronize(end));
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, start, end));
+        const double us = ms * 1.e3 / reps;
+        int64_t pairs = 0;
+        for (int i = 0; i < rows; ++i)
+            pairs += window ? std::min<int64_t>(window, pos0 + i + 1) : pos0 + i + 1;
+        std::printf("prompt %s rows=%d us=%.2f effective_TFLOPs=%.3f\n", name, rows, us, 4. * pairs * H * HD / (us * 1.e6));
+        ck(cudaEventDestroy(start));
+        ck(cudaEventDestroy(end));
+        cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
+        return;
+    }
     std::vector<float> out(q.size()), again(q.size());
     ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaMemcpy(again.data(), dout, again.size() * 4, cudaMemcpyDeviceToHost));
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
-    double max_err = 0, sum_sq = 0, ref_sq = 0;
+    double max_err = 0, max_rel = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
         const int64_t p = pos0 + r, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
@@ -97,28 +118,53 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
                 o = o / l / (1.0 + std::exp(-(double) gate[at]));
                 const double e = std::fabs(o - out[at]);
                 max_err = std::max(max_err, e);
+                max_rel = std::max(max_rel, e / std::max(1.e-6, std::fabs(o)));
                 sum_sq += e * e, ref_sq += o * o;
             }
         }
         if (r == rows - 1) break;
     }
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
-    std::printf("%s: max abs error %.3g, relative rms %.3g\n", name, max_err, rel);
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < out.size() * sizeof(float); ++i)
+        hash = (hash ^ reinterpret_cast<const uint8_t*>(out.data())[i]) * 1099511628211ull;
+    std::printf("%s: max abs error %.7g, max rel %.7g, relative rms %.7g, bits=%016llx\n",
+                name, max_err, max_rel, rel, (unsigned long long) hash);
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    // The last block may be smaller than a full wave. Move its rows to
+    // single-position blocks with the same causal prefix.
+    bool same = true;
+    for (int i : {0, 1, rows / 2, rows - 2, rows - 1}) {
+        auto one = a;
+        const size_t at = (size_t) i * H * HD;
+        one.q += at;
+        one.gate += at;
+        one.pos0 += i;
+        mg::attn_prompt(one, 1, nullptr);
+        ck(cudaMemcpy(again.data(), dout, H * HD * sizeof(float), cudaMemcpyDeviceToHost));
+        same &= std::memcmp(out.data() + at, again.data(), H * HD * sizeof(float)) == 0;
+    }
+    check(same, "prompt rows agree bitwise with solo calls");
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");
         return 77;
     }
+    if (argc == 2 && !std::strcmp(argv[1], "--bench")) {
+        run("window", 2048, 4128, 3990, 2048, 0.25, true);
+        run("global", 0, 32768, 30720, 2048, 0.25, true);
+        return 0;
+    }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
+    run("window crossing the ring, partial first and last tiles", 2048, 4128, 4079, 113, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

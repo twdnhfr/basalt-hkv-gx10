@@ -299,11 +299,23 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 mma(s[2 * kb + 1], qf[ks], b2, b3);
             }
     };
-    const auto soft_pv = [&](int tile, const float (&s)[NK][4], const __half* Vt) {
+    const auto soft_pv = [&](int tile, float (&s)[NK][4], const __half* Vt) {
         // The intersection of all rows' visible intervals. Only its two
         // boundaries can require different masks for rows of this block.
         const int base = tile * kKeys;
-        const bool inside = wide && (W == 0 || base > kmax - W) && base + kKeys - 1 <= (int) a.pos0 + first;
+        if constexpr (wide) {
+            if ((W > 0 && base <= kmax - W) || base + kKeys - 1 > (int) a.pos0 + first) {
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                    for (int e = 0; e < 2; ++e)
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            const int key = base + nt * 8 + 2 * t + c;
+                            if (key < rlo[e] || key > rhi[e]) s[nt][2 * e + c] = -INFINITY;
+                        }
+            }
+        }
         float p[2][NK][2];
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
@@ -313,7 +325,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
 #pragma unroll
                 for (int c = 0; c < 2; ++c) {
                     const int key = base + nt * 8 + 2 * t + c;
-                    const bool ok = inside || (key >= rlo[e] && key <= rhi[e]);
+                    const bool ok = wide || (key >= rlo[e] && key <= rhi[e]);
                     v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
                     mx = fmaxf(mx, v[nt][c]);
                 }
@@ -349,39 +361,30 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             }
         }
     };
-    const auto finish = [&](int s, int tile, const float (&sc)[NK][4]) {
+    float sc[NK][4] = {};
+    bar_wait(full, 0);
+    qk(keys_of(0), sc);
+    for (int i = 0; t0 + i <= t1; ++i) {
+        const int s = i % kStages, tile = t0 + i;
+        const int s1 = (i + 1) % kStages;
+        float sn[NK][4] = {};
+        if (tile < t1) {
+            bar_wait(full + s1, (unsigned) (((i + 1) / kStages) & 1));
+            if constexpr (!wide) qk(keys_of(s1), sn);
+        }
+        // The extra consumers need the score registers back before the
+        // next tile's matrix product. Its transfer can already be in flight.
         soft_pv(tile, sc, keys_of(s) + kKeys * HD);
-        if constexpr (C::kDirect) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // reads before the refill
+        if constexpr (wide) {
+            if (tile < t1) qk(keys_of(s1), sn);
+        }
+        if constexpr (C::kDirect) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
         __syncwarp();
         if (lane == 0) bar_arrive(empty + s);
-    };
-    if constexpr (wide) {
-        // Finish the value product before creating the next score tile.
-        for (int i = 0; t0 + i <= t1; ++i) {
-            const int s = i % kStages;
-            bar_wait(full + s, (unsigned) ((i / kStages) & 1));
-            float sc[NK][4] = {};
-            qk(keys_of(s), sc);
-            finish(s, t0 + i, sc);
-        }
-    } else {
-        float sc[NK][4] = {};
-        bar_wait(full, 0);
-        qk(keys_of(0), sc);
-        for (int i = 0; t0 + i <= t1; ++i) {
-            const int s = i % kStages, tile = t0 + i;
-            float sn[NK][4] = {};
-            if (tile < t1) {
-                const int s1 = (i + 1) % kStages;
-                bar_wait(full + s1, (unsigned) (((i + 1) / kStages) & 1));
-                qk(keys_of(s1), sn);
-            }
-            finish(s, tile, sc);
 #pragma unroll
-            for (int x = 0; x < NK; ++x)
+        for (int x = 0; x < NK; ++x)
 #pragma unroll
-                for (int y = 0; y < 4; ++y) sc[x][y] = sn[x][y];
-        }
+            for (int y = 0; y < 4; ++y) sc[x][y] = sn[x][y];
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
