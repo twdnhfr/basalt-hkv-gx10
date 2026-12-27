@@ -15,6 +15,11 @@ namespace basalt::models::museglimmer {
 constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
 
+// A global cache and the first pass through a ring use the key itself.
+__device__ __forceinline__ int64_t cache_cell(int64_t key, int64_t capacity) {
+    return key < capacity ? key : key % capacity;
+}
+
 // Where a call of `rows` rows keeps its chunks' (max, sum) pairs in the scratch, in floats.
 __host__ __device__ __forceinline__ size_t part_ml(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kHeadDim; }
 

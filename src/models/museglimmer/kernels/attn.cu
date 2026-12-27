@@ -82,7 +82,7 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t key = lo + i / (2 * L);
         const int kind = (int) (i / L) & 1, j = (int) (i % L);
-        const int64_t cell = key % c.cap;
+        const int64_t cell = cache_cell(key, c.cap);
         const int64_t off = (int64_t) j * 128 < len ? (int64_t) j * 128 : len - 1;
         const uint8_t* a = static_cast<const uint8_t*>(kind ? c.v : c.k) + cell * (kind ? vs : ks) + off;
         asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     if (item >= sh.n_head + 2 * sh.n_kv || r >= rows) return;
     const int pos = p.pos[r];
     const SegKv& c = seg_kv(p.kv, r);
-    const int64_t cell = tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos) % c.cap;
+    const int64_t cell = cache_cell(tree_cell(p.tree ? p.tree + (size_t) r * kTreeSlots : nullptr, pos), c.cap);
     float x[D];
     const float* src;
     int kind;   // 0 q, 1 k, 2 v
@@ -245,8 +245,8 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const int64_t w0 = t.w0 - (c.probes ? t.archive_shift : 0);
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((w0 + t.path[k]) % c.cap) * stride);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(base + ((w0 + k) % c.cap) * stride);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(base + cache_cell(w0 + t.path[k], c.cap) * stride);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(base + cache_cell(w0 + k, c.cap) * stride);
         for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
         __syncthreads();
     }

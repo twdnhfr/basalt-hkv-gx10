@@ -35,6 +35,7 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
+    bool split_tree = false;
 };
 
 void check(const char* what) {
@@ -134,13 +135,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    // A group of warps stages one segment. A batch or a tree uses one warp per row.
+    const int h = blockIdx.y % sh.n_kv;
+    int ch = blockIdx.x;
+    // A group of warps stages one segment. A tree shares complete prefix
+    // chunks only. Its boundary chunk and descendants are private to each row.
     const SegKv cache = a.kv.c[bk::seg_of(a.kv.at, r0)];
     const int shift = Mapped ? cache.view[0] : 0;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j] - shift, W);
+        if (a.split_tree) {
+            const int root = a.tree[(size_t) (r0 + j) * kTreeSlots] - shift;
+            const int first = root > sp.lo ? (int) ((root - sp.lo) / sp.len) : 0;
+            if constexpr (RG == 1) ch += first;
+            else if (ch >= first) continue;
+        }
         if (ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
         kmin = min(kmin, lo), kmax = max(kmax, hi);
@@ -179,7 +188,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
+    const int32_t* tt = RG == 1 && a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;
     const auto cell_of = [&](int key) {
         if constexpr (Mapped) {
             // The archive remains at its absolute positions. Map only the compact view,
@@ -188,7 +197,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 return (int64_t) (cache.view[1 + key / kHkvPage] * kHkvPage + key % kHkvPage);
             return tree_cell(tt, key + shift);
         }
-        return tree_cell(tt, key) % cache.cap;
+        return cache_cell(tree_cell(tt, key), cache.cap);
     };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
@@ -458,14 +467,24 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (d.kv.c[0].view && keys >= kHkvArchiveMin) {
-        if (rg > 1) launch_kf<kDecRows, (int) KvType::F16, true>(a, rows, grid, st);
-        else launch_kf<1, (int) KvType::F16, true>(a, rows, grid, st);
-    } else if (rg > 1) launch<kDecRows>(a, rows, grid, st);
-    else launch<1>(a, rows, grid, st);
+    const bool solo = rows > 1 && d.kv.at.n == 0;
+    a.split_tree = BASALT_CUDA_CC == 121 && solo && d.tree;
+    const bool grouped = solo && (!d.tree || a.split_tree);
+    const bool mapped = d.kv.c[0].view && keys >= kHkvArchiveMin;
+    const unsigned chunks = (unsigned) chunk_bound(keys);
+    if (grouped) {
+        const dim3 grid(chunks, (unsigned) ((rows + kDecRows - 1) / kDecRows * d.sh.n_kv));
+        if (mapped) launch_kf<kDecRows, (int) KvType::F16, true>(a, rows, grid, st);
+        else launch<kDecRows>(a, rows, grid, st);
+    }
+    if (!grouped || a.split_tree) {
+        // A path can begin at the very last key of a chunk. Retain the
+        // original chunk indices and merge order for every row.
+        constexpr unsigned tail = 1 + (kTreeSlots - 2 + kMinChunk - 1) / kMinChunk;
+        const dim3 grid(a.split_tree && chunks > tail ? tail : chunks, (unsigned) (rows * d.sh.n_kv));
+        if (mapped) launch_kf<1, (int) KvType::F16, true>(a, rows, grid, st);
+        else launch<1>(a, rows, grid, st);
+    }
     check("attn_chunks");
 }
 
