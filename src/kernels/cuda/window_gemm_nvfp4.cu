@@ -23,9 +23,12 @@ const Kernel& nvfp4_swiglu() {
 // loads, not the products, set a card's power at these widths), the weights staged by tensor copies; past 16 rows two
 // warps split a tile's columns; the same sums in the same order
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
+// In a two-column-tile window, narrower blocks trade activation reuse for
+// more independent work on the integrated target. Keep the split-K plan.
+constexpr int MW_2 = BASALT_CUDA_CC == 121 ? 1 : MW_W;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
+                        k2 = make_kernel<F, 64 * MW_2, 1, CH, ST, 2, MW_2, 1, true>(),
                         k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, true>(),
                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
@@ -34,7 +37,7 @@ const Kernel& nvfp4_wide(int nt) {
 // a SwiGLU pair: 64-row blocks of both matrices, each 128-row scale line read by two blocks
 const Kernel& nvfp4_swiglu_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>(),
+                        k2 = make_kernel<F, 32 * MW_2, 2, CH, ST, 2, MW_2, 1, true>(),
                         k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, true>(),
                         k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
