@@ -38,6 +38,14 @@ inline int sweep_rows(int64_t length) {
 inline uint64_t sweep_bytes(int64_t length, int rows, int width, int64_t tap_rows) {
     return (uint64_t) length * kHkvCellBytes + (uint64_t) (rows + tap_rows) * width * sizeof(float);
 }
+// A load only promises the original workspace. After trimming the prefix,
+// use spare memory for more residuals, up to twice that workspace. Leave
+// room for other sessions and bound the combined global KV allocations.
+inline uint64_t sweep_budget(uint64_t baseline, uint64_t whole, uint64_t fixed, uint64_t available) {
+    constexpr uint64_t cap = 4ull << 30;
+    const uint64_t ceiling = cap - std::min(cap, fixed);
+    return std::max(baseline, std::min({whole, baseline * 2, ceiling, available / 8}));
+}
 // Pack the most expensive (latest) sweep first. Earlier sweeps can reuse
 // space for cells not yet created and draft taps they no longer need.
 inline int64_t sweep_begin(int64_t first, int64_t stop, int width, int64_t tap_from, uint64_t budget) {
@@ -128,6 +136,7 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    uint64_t pool_room(int card = 0) const;   ///< free memory after the card and vision reserves
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
 
@@ -140,7 +149,6 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
-    uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;

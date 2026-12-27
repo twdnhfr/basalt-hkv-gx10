@@ -31,6 +31,23 @@ void check(bool ok, const char* what) {
 
 void sweep_limits() {
     constexpr int width = 6656;
+    constexpr uint64_t fixed = 773ull << 20;
+    const uint64_t base = mg::sweep_bytes(1048063, mg::sweep_rows(1048063), width, 3583);
+    const uint64_t whole = mg::sweep_bytes(1048063, 1048063 - 65536, width, 3583);
+    const auto budget = mg::sweep_budget(base, whole, fixed, 40ull << 30);
+    check(budget + fixed == (4ull << 30), "high headroom exceeds the combined KV budget");
+    check(mg::sweep_budget(base, whole, fixed, 0) == base, "headroom failure must preserve load sizing");
+    check(mg::sweep_budget(base, whole, fixed, 24ull << 30) == (3ull << 30), "intermediate memory budget");
+    check(mg::sweep_budget(base, base, fixed, 40ull << 30) == base, "short input overallocated");
+    int passes_full = 0;
+    uint64_t read = 0;
+    for (int64_t stop = 1048063; stop > 65536; ++passes_full) {
+        const int64_t at = mg::sweep_begin(65536, stop, width, 1044480, budget);
+        if (at >= stop) return check(false, "stalled adaptive sweep");
+        read += (at - mg::kHkvRecent) / mg::kHkvPage * mg::kHkvPage * 13ull * mg::kHkvCellBytes;
+        stop = at;
+    }
+    check(passes_full == 10 && read == 66903343104ull, "adaptive FP16 sweep traffic");
     for (int first : {65536, 65537, 67577}) {
         for (int64_t limit : {67584, 67591, 75783, 131071, 262144, 1048063, 1048576}) {
             for (int ring : {0, 2112}) {

@@ -11,8 +11,15 @@ namespace {
 struct Cancelled {};
 struct Scratch {
     uint8_t* bytes = nullptr;
-    explicit Scratch(uint64_t n) {
-        if (cudaMalloc(&bytes, n) != cudaSuccess) {
+    uint64_t size;
+    explicit Scratch(uint64_t n, uint64_t minimum = 0) : size(n) {
+        cudaError_t result = cudaMalloc(&bytes, size);
+        if (result == cudaErrorMemoryAllocation && minimum && minimum < n) {
+            cudaGetLastError();
+            size = minimum;
+            result = cudaMalloc(&bytes, size);
+        }
+        if (result != cudaSuccess) {
             cudaGetLastError();
             throw std::runtime_error("cannot allocate layer staging");
         }
@@ -47,26 +54,32 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
     // just the complete chunks covering the end of the drafter's context ring.
     const int64_t tap_from = ds_ ? std::max<int64_t>(r.pos + start, (limit - ds_->cells) / kChunk * kChunk) : limit;
     const int64_t tap_rows = std::min<int64_t>(reserved, limit - tap_from);
-    const uint64_t bytes = sweep_bytes(limit, reserved, stride, tap_rows);
+    const uint64_t baseline = sweep_bytes(limit, reserved, stride, tap_rows);
     const uint64_t before_read = archive_.read, before_write = archive_.written;
     const uint64_t initial = pooled_[0].backing();
     int sweeps = 0;
     int observed = archive_.observed_at == r.pos + start ? archive_.observed : 0;
     try {
+        // Release the dense prefix before allocating the layer workspace.
+        // Its final selection is only needed after the last sweep.
+        if (!archive_.cold)
+            archive_.pack(caches_, r.pos + start, stream_, {}, true);
+        constexpr int live = Archive::retained + 2 * kHkvRecent;
+        pooled_[0].trim(live, m_.kv_pool(0));
+        const uint64_t resident = pooled_[0].backing();
+        const uint64_t globals = std::count(g_.swa.begin(), g_.swa.end(), false);
+        const uint64_t fixed = globals * (live * kHkvCellBytes + hkv_box_bytes(m_.context(), g_.n_kv, g_.hd)
+            + kHkvProbeFloats * sizeof(float)) + (m_.context() / kHkvPage) * kMaxHeads * kHkvProbeSamples * sizeof(float);
+        const uint64_t whole = sweep_bytes(limit, end - start, stride, limit - tap_from);
+        const uint64_t available = m_.pool_room();
+        Scratch scratch(sweep_budget(baseline, whole, fixed, available), baseline);
+        const uint64_t bytes = scratch.size;
         std::vector<int64_t> stops;
         for (int64_t stop = limit; stop > r.pos + start;) {
             stops.push_back(stop);
             stop = sweep_begin(r.pos + start, stop, stride, tap_from, bytes);
             if (stop == stops.back()) throw std::runtime_error("insufficient layer workspace");
         }
-        // Release the dense prefix before allocating the layer workspace.
-        // Its final selection is only needed after the last sweep.
-        if (!archive_.cold) {
-            archive_.pack(caches_, r.pos + start, stream_, {}, true);
-            pooled_[0].trim(Archive::retained + 2 * kHkvRecent, m_.kv_pool(0));
-        }
-        const uint64_t resident = pooled_[0].backing();
-        Scratch scratch(bytes);
         auto views = caches_;
         while (!stops.empty()) {
             const int64_t pos = r.pos + start;
@@ -110,6 +123,8 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
             pooled_[0].trim(Archive::retained + 2 * kHkvRecent, m_.kv_pool(0));
             if (r.progress) r.progress(start);
         }
+        basalt::log::info("basalt museglimmer", "hkv-stream: %llu baseline bytes, %llu global bytes including staging",
+                          (unsigned long long) baseline, (unsigned long long) (fixed + bytes));
         basalt::log::info("basalt museglimmer", "hkv-stream: %lld positions, %d sweeps, %llu staged bytes, "
                           "%llu initial pool bytes, %llu resident pool bytes, %llu archive bytes read, %llu written",
                           (long long) limit, sweeps, (unsigned long long) bytes, (unsigned long long) initial, (unsigned long long) resident,
