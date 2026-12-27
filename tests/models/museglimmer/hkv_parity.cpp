@@ -58,6 +58,7 @@ struct Error {
 };
 
 void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, int ring = 0) {
+    const int cap = ring ? ring : n;
     const int stride = pooled ? 13 * 2 * K * D : K * D + (perf ? 0 : 16);
     const int offset = perf ? 0 : 8;
     const int cols = H * D;
@@ -88,7 +89,7 @@ void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, i
     Device<float> dq(q), dg(gate), scratch(mg::attn_scratch_floats(rows, H, D));
     Device<int> dp(pos);
     Device<__nv_bfloat16> out(q.size());
-    const int prefix = n >= mg::kHkvArchiveMin ? (n - rows - mg::kHkvRecent) / Page : 0;
+    const int prefix = !ring && n >= mg::kHkvArchiveMin ? (n - rows - mg::kHkvRecent) / Page : 0;
     const int shift = prefix ? (prefix - mg::kHkvKeep) * Page : 0;
     std::vector<int32_t> view(mg::kHkvKeep + 1);
     view[0] = shift;
@@ -102,17 +103,17 @@ void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, i
     }
     const auto kept = [&](int i) { return i / Page >= prefix || live[i / Page]; };
     Device<int32_t> dm(view);
-    Device<__half> dk((size_t) n * stride), dv(pooled ? 1 : dk.n);
-    Device<uint8_t> db(std::max<size_t>(1, mg::hkv_box_bytes(std::max(n, mg::kHkvArchiveMin), K, D)));
+    Device<__half> dk((size_t) cap * stride), dv(pooled ? 1 : dk.n);
+    Device<uint8_t> db(std::max<size_t>(1, mg::hkv_box_bytes(std::max(cap, mg::kHkvArchiveMin), K, D)));
     std::vector<__half> k, v;
     if (perf) {
         // Copy a random stripe to fill the device buffers, so timing excludes host random generation.
-        const int stripe = std::min(n, 16384);
+        const int stripe = std::min(cap, 16384);
         const int pitch = pooled ? 2 * K * D : stride;
         std::vector<__half> f((size_t) stripe * pitch);
         for (auto& x : f) x = __float2half(norm(rng));
-        for (int p = 0; p < n; p += stripe) {
-            const int height = std::min(n - p, stripe);
+        for (int p = 0; p < cap; p += stripe) {
+            const int height = std::min(cap - p, stripe);
             ck(cudaMemcpy2D(dk.p + (size_t) p * stride, stride * 2, f.data(), pitch * 2, pitch * 2, height, cudaMemcpyHostToDevice));
             if (!pooled) ck(cudaMemcpy(dv.p + (size_t) p * stride, f.data(), (size_t) height * stride * 2, cudaMemcpyHostToDevice));
         }
@@ -128,11 +129,12 @@ void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, i
     a.q = dq.p, a.gate = dg.p, a.ld_gate = cols, a.pos = dp.p;
     a.sh = {H, K, D, 0, ring ? 2048 : 0};
     a.tree = branch ? dt.p : nullptr;
-    a.kv.c[0] = {dk.p + offset, pooled ? dk.p + K * D : dv.p + offset, ring ? ring : n, stride * 2, stride * 2, db.p};
+    a.kv.c[0] = {dk.p + offset, pooled ? dk.p + K * D : dv.p + offset, cap, stride * 2, stride * 2, db.p};
     a.max_keys = n;
     a.scratch = scratch.p;
     a.act = out.p;
-    const int pages = n / Page;
+    // The index covers physical cells, even after several trips around a ring.
+    const int pages = std::min(n, cap) / Page;
     mg::hkv_index(a.kv.c[0], 0, pages / 2, nullptr);
     mg::hkv_index(a.kv.c[0], pages / 2, pages - pages / 2, nullptr);
     mg::attn_decode(a, rows, nullptr);
@@ -142,9 +144,10 @@ void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, i
     const auto selected = out.get();
     int64_t active = 0, total = 0;
     bool covered = true;
+    const auto first_key = [&](int r) { return ring ? std::max(0, pos[r] - a.sh.window + 1) : 0; };
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < K; ++h)
-            for (int i = 0; i <= pos[r]; ++i) {
+            for (int i = first_key(r); i <= pos[r]; ++i) {
                 const bool keep = kept(i);
                 ++total;
                 active += keep;
@@ -258,7 +261,7 @@ void run(int n, int rows, bool perf, bool pooled = false, bool branch = false, i
     }
     Error reference, change, baseline;
     const int r = rows - 1;
-    const int lo = ring ? std::max(0, pos[r] - 2047) : 0;
+    const int lo = first_key(r);
     const auto source = [&](int i) {
         const int physical = branch && i >= root ? tree[r * mg::kTreeSlots + i - root + 1] : i;
         return ring ? physical % ring : physical;
@@ -320,9 +323,25 @@ int main(int argc, char** argv) {
     } else {
         run(32768, 4, false);
         run(131137, 5, false);
-        run(95, 16, false, false, true);
-        run(4143, 16, false, false, true, 4128);
-        run(65583, 16, false, false, true);
+        // A chain starting at the last key of a chunk needs all five tail
+        // chunks. Exercise the transition to longer chunks within a call.
+        run(65, 16, false);
+        for (int n : {143, 1039, 1087, 65600}) run(n, 64, false);
+        // Siblings, partially filled groups, ring wrap and the archive threshold.
+        const auto forked = [](int n, int rows, int ring = 0) { run(n, rows, false, false, true, ring); };
+        forked(17, 2);
+        forked(31, 3);
+        forked(32, 7);
+        forked(64, 15);
+        forked(95, 16);
+        forked(2049, 13);
+        forked(4113, 5, 4128);
+        forked(4143, 16, 4128);
+        forked(4191, 64, 4128);
+        forked(8293, 37, 4128);
+        forked(65536, 3);
+        forked(65583, 16);
+        forked(65617, 17);
     }
     return failures ? 1 : 0;
 }
