@@ -8,7 +8,8 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
   src/models/museglimmer/drafter.cpp src/models/museglimmer/drafter_load.cpp
-  src/models/museglimmer/batch_draft.cpp src/models/museglimmer/archive.cpp src/models/museglimmer/session_stream.cpp)
+  src/models/museglimmer/batch_draft.cpp src/models/museglimmer/archive.cpp src/models/museglimmer/archive_io.cpp
+  src/models/museglimmer/session_stream.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
@@ -59,7 +60,8 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_hkv_archive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_hkv_archive_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_hkv_archive COMMAND museglimmer_hkv_archive_test)
-  set_tests_properties(museglimmer_hkv_archive PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  basalt_gpu_test(NAME museglimmer_hkv_archive_int8 COMMAND museglimmer_hkv_archive_test --int8)
+  set_tests_properties(museglimmer_hkv_archive museglimmer_hkv_archive_int8 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(museglimmer_hkv_session_test tests/models/museglimmer/hkv_session_test.cpp)
   target_include_directories(museglimmer_hkv_session_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_hkv_session_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target} warnings)

@@ -200,8 +200,8 @@ model::Result Session::archive_pack(int64_t pos) {
                 if (auto b = start_turn(pos); !b.ok()) return b;
                 const uint64_t before = archive_.read;
                 archive_.finish_turn(caches_, pos, stream_, hist_);
-                basalt::log::info("basalt museglimmer", "hkv-stream: reused %lld archived positions, %llu overlay bytes read",
-                                  (long long) archive_.cold, (unsigned long long) (archive_.read - before));
+                basalt::log::info("basalt museglimmer", "%s: reused %lld archived positions, %llu overlay bytes read",
+                                  kv_name(m_.kv_type()), (long long) archive_.cold, (unsigned long long) (archive_.read - before));
             } else if (pos >= archive_.refresh_at) {
                 archive_.refresh(caches_, pos, stream_);
                 if (!archive_.ram) basalt::log::info("basalt museglimmer", "%s: refreshed at %lld, %llu bytes read in total",
@@ -231,7 +231,7 @@ model::Result Session::archive_pack(int64_t pos) {
                           "%llu bytes released", kv_name(m_.kv_type()), (long long) pos, (long long) active, (unsigned long long) archive_.written,
                           (unsigned long long) archive_.read, (unsigned long long) (before - pooled_[0].backing()));
     } catch (const std::exception& e) {
-        stale_ = archive_.cold != 0;
+        stale_ = archive_.cold != 0 || archive_.compressed;
         clear_archive();
         return {model::Status::Error, std::string("museglimmer: archive pack: ") + e.what()};
     }
@@ -267,7 +267,8 @@ model::Result Session::archive_expand(int64_t pos) {
     if (!pooled_[0].back(restore, m_.kv_pool(0), m_.clear_stream(0), refused, err))
         return {refused ? model::Status::Refused : model::Status::Error, "museglimmer: archive restore: " + err};
     try {
-        const uint64_t bytes = archive_.streaming ? std::min(restore, archive_.cold) * (uint64_t) cells_bytes(1) : archive_.written;
+        const uint64_t bytes = archive_.streaming
+            ? archive_.disk_bytes(std::min(restore, archive_.cold)) * (cells_bytes(1) / kHkvCellBytes) : archive_.written;
         archive_.expand(caches_, archive_.streaming ? pos : n, stream_);
         basalt::log::info("basalt museglimmer", "%s: restored %llu bytes for a full read", kv_name(m_.kv_type()), (unsigned long long) bytes);
     } catch (const std::exception& e) {

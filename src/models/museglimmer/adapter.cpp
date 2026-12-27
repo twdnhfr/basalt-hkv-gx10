@@ -57,7 +57,8 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override {
-        return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"hkv", true}, {"hkv-nvme", true}, {"hkv-stream", true}};
+        return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"hkv", true}, {"hkv-nvme", true},
+                {"hkv-stream", true}, {"hkv-stream-int8", true}};
     }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
@@ -66,13 +67,16 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
-        if (o.kv == "hkv" || o.kv == "hkv-nvme" || o.kv == "hkv-stream") {
+        const bool compressed = o.kv == "hkv-stream-int8";
+        const bool streaming = compressed || o.kv == "hkv-stream";
+        if (o.kv == "hkv" || o.kv == "hkv-nvme" || streaming) {
             if (o.kv != "hkv" && (o.batch > 1 || o.kv_floor != 0)) {
                 basalt::log::error("basalt museglimmer", "%s requires --max-running 1 and --kv-pool on", o.kv.c_str());
                 return 2;
             }
             o.lossy.push_back({"--kv", "--kv " + o.kv + " selects a subset of old global keys during long decode" +
-                                         (o.kv == "hkv-stream" ? " and cached follow-up prompts" : "")});
+                                         (streaming ? " and cached follow-up prompts" : "") +
+                                         (compressed ? " and quantizes old keys and values to INT8 during ingest" : "")});
         }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {

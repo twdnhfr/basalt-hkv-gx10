@@ -56,6 +56,7 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
     const int64_t tap_rows = std::min<int64_t>(reserved, limit - tap_from);
     const uint64_t baseline = sweep_bytes(limit, reserved, stride, tap_rows);
     const uint64_t before_read = archive_.read, before_write = archive_.written;
+    const uint64_t before_prefetch = archive_.prefetched;
     const uint64_t initial = pooled_[0].backing();
     int sweeps = 0;
     int observed = archive_.observed_at == r.pos + start ? archive_.observed : 0;
@@ -65,11 +66,13 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
         if (!archive_.cold)
             archive_.pack(caches_, r.pos + start, stream_, {}, true);
         constexpr int live = Archive::retained + 2 * kHkvRecent;
-        pooled_[0].trim(live, m_.kv_pool(0));
+        const int64_t keep = std::max<int64_t>(live, r.pos + start - archive_.shift());
+        pooled_[0].trim(keep, m_.kv_pool(0));
         const uint64_t resident = pooled_[0].backing();
         const uint64_t globals = std::count(g_.swa.begin(), g_.swa.end(), false);
-        const uint64_t fixed = globals * (live * kHkvCellBytes + hkv_box_bytes(m_.context(), g_.n_kv, g_.hd)
-            + kHkvProbeFloats * sizeof(float)) + (m_.context() / kHkvPage) * kMaxHeads * kHkvProbeSamples * sizeof(float);
+        const uint64_t fixed = globals * (keep * kHkvCellBytes + hkv_box_bytes(m_.context(), g_.n_kv, g_.hd)
+            + kHkvProbeFloats * sizeof(float)) + (m_.context() / kHkvPage) * kMaxHeads * kHkvProbeSamples * sizeof(float)
+            + (archive_.compressed ? kHkvCodecBytes : 0);
         const uint64_t whole = sweep_bytes(limit, end - start, stride, limit - tap_from);
         const uint64_t available = m_.pool_room();
         Scratch scratch(sweep_budget(baseline, whole, fixed, available), baseline);
@@ -123,11 +126,13 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
             pooled_[0].trim(Archive::retained + 2 * kHkvRecent, m_.kv_pool(0));
             if (r.progress) r.progress(start);
         }
-        basalt::log::info("basalt museglimmer", "hkv-stream: %llu baseline bytes, %llu global bytes including staging",
-                          (unsigned long long) baseline, (unsigned long long) (fixed + bytes));
-        basalt::log::info("basalt museglimmer", "hkv-stream: %lld positions, %d sweeps, %llu staged bytes, "
+        basalt::log::info("basalt museglimmer", "%s: %llu baseline bytes, %llu global bytes including staging, %llu prefetched bytes",
+                          kv_name(m_.kv_type()), (unsigned long long) baseline, (unsigned long long) (fixed + bytes),
+                          (unsigned long long) (archive_.prefetched - before_prefetch));
+        basalt::log::info("basalt museglimmer", "%s: %lld positions, %d sweeps, %llu staged bytes, "
                           "%llu initial pool bytes, %llu resident pool bytes, %llu archive bytes read, %llu written",
-                          (long long) limit, sweeps, (unsigned long long) bytes, (unsigned long long) initial, (unsigned long long) resident,
+                          kv_name(m_.kv_type()), (long long) limit, sweeps, (unsigned long long) bytes, (unsigned long long) initial,
+                          (unsigned long long) resident,
                           (unsigned long long) (archive_.read - before_read), (unsigned long long) (archive_.written - before_write));
     } catch (const Cancelled&) {
         clear_archive();
@@ -147,8 +152,8 @@ model::Result Session::start_turn(int64_t pos) {
         if (!archive_.pending || archive_.anchored_at != archive_.cold)
             archive_.begin_turn(caches_, hist_, stream_);
         if (archive_.read > before)
-            basalt::log::info("basalt museglimmer", "hkv-stream: anchors loaded, %llu bytes read",
-                              (unsigned long long) (archive_.read - before));
+            basalt::log::info("basalt museglimmer", "%s: anchors loaded, %llu bytes read",
+                              kv_name(m_.kv_type()), (unsigned long long) (archive_.read - before));
     } catch (const std::exception& e) {
         stale_ = true;
         clear_archive();

@@ -1,6 +1,7 @@
-// Each full page is a consecutive run of FP16 keys and values for one global layer.
+// Each full page stores the keys and values of one global layer.
 // The input and output buffers keep their pooled strides and stable graph addresses.
 #include "models/museglimmer/archive.hpp"
+#include "models/museglimmer/archive_io.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
@@ -18,7 +19,6 @@ namespace basalt::models::museglimmer {
 namespace {
 constexpr int kCell = kHkvCellBytes;
 constexpr int kPageBytes = kHkvPage * kCell;
-constexpr int kSlab = 128 * kPageBytes;
 constexpr int kKeep = Archive::retained / kHkvPage;
 constexpr int kSink = kHkvSink / kHkvPage;
 constexpr int kSwap = 16;
@@ -238,12 +238,6 @@ std::vector<int> turn_pages(const std::vector<float>& scores, int pages, int sam
     return ids;
 }
 
-struct Slab {
-    std::vector<uint8_t> bytes;
-    explicit Slab(bool enabled = true, size_t size = kSlab) : bytes(enabled ? size + 4095 : 0) {}
-    uint8_t* data() { return (uint8_t*) (((uintptr_t) bytes.data() + 4095) & ~(uintptr_t) 4095); }
-};
-
 // RAM keeps the canonical archive in place. Only the small page table changes, and
 // captured graphs always read that table from the same address.
 void set_view(const SegKv& c, int64_t shift, const std::vector<int>& ids, cudaStream_t st) {
@@ -252,69 +246,6 @@ void set_view(const SegKv& c, int64_t shift, const std::vector<int>& ids, cudaSt
     std::copy(ids.begin(), ids.end(), map.begin() + 1);
     ck(cudaMemcpyAsync(c.view, map.data(), sizeof(map), cudaMemcpyHostToDevice, st));
     ck(cudaStreamSynchronize(st));
-}
-
-void transfer(const SegKv& c, int fd, uint64_t off, uint8_t* slab, int64_t cells, bool write) {
-    for (int64_t start = 0; start < cells; start += kSlab / kCell) {
-        auto* dev = static_cast<uint8_t*>(c.k) + start * c.cs;
-        const size_t n = (size_t) std::min<int64_t>(kSlab / kCell, cells - start);
-        if (write) {
-            ck(cudaMemcpy2D(slab, kCell, dev, c.cs, kCell, n, cudaMemcpyDeviceToHost));
-            require(platform::pwrite_all(fd, slab, n * kCell, off), "hkv-nvme: archive write failed");
-        } else {
-            require(platform::pread_all(fd, slab, n * kCell, off), "hkv-nvme: archive restore failed");
-            ck(cudaMemcpy2D(dev, c.cs, slab, kCell, kCell, n, cudaMemcpyHostToDevice));
-            ck(cudaStreamSynchronize(nullptr));
-        }
-        off += n * kCell;
-    }
-}
-
-void page_in(const SegKv& c, int fd, uint64_t off, uint8_t* slab, const std::vector<int>& ids, int slot = 0) {
-    for (int start = 0; start < (int) ids.size();) {
-        const int n = std::min(kSlab / kPageBytes, (int) ids.size() - start);
-        for (int i = 0; i < n;) {
-            int run = 1;
-            while (i + run < n && ids[start + i + run] == ids[start + i] + run) ++run;
-            require(platform::pread_all(fd, slab + i * kPageBytes, (uint64_t) run * kPageBytes,
-                                        off + (uint64_t) ids[start + i] * kPageBytes), "hkv-nvme: page-in failed");
-            i += run;
-        }
-        auto* dst = static_cast<uint8_t*>(c.k) + (int64_t) (slot + start) * kHkvPage * c.cs;
-        ck(cudaMemcpy2D(dst, c.cs, slab, kCell, kCell, n * kHkvPage, cudaMemcpyHostToDevice));
-        ck(cudaStreamSynchronize(nullptr));
-        start += n;
-    }
-}
-
-// Assemble a new view in a disjoint slab before overwriting any old slot.
-// Coalesce contiguous runs from either the current pool or the on-disk prefix.
-uint64_t remap(const SegKv& c, int fd, uint64_t off, uint8_t* slab, int pages, const std::vector<int>& current,
-               const std::vector<int>& ids, int slot) {
-    std::vector<int> source(pages, -1);
-    for (int i = 0; i < (int) current.size(); ++i)
-        if (current[i] >= 0 && current[i] < pages) source[current[i]] = i;
-    uint64_t bytes = 0;
-    auto* base = static_cast<uint8_t*>(c.k);
-    const int count = (int) ids.size();
-    for (int i = 0; i < count;) {
-        const int from = source[ids[i]];
-        int n = 1;
-        if (from >= 0) {
-            while (i + n < count && source[ids[i + n]] == from + n) ++n;
-            ck(cudaMemcpy2D(slab + i * kPageBytes, kCell, base + from * kHkvPage * c.cs, c.cs,
-                            kCell, n * kHkvPage, cudaMemcpyDeviceToHost));
-        } else {
-            while (i + n < count && ids[i + n] == ids[i] + n && source[ids[i + n]] < 0) ++n;
-            require(platform::pread_all(fd, slab + i * kPageBytes, (uint64_t) n * kPageBytes,
-                                        off + (uint64_t) ids[i] * kPageBytes), "hkv-stream: page read failed");
-            bytes += (uint64_t) n * kPageBytes;
-        }
-        i += n;
-    }
-    ck(cudaMemcpy2D(base + slot * kHkvPage * c.cs, c.cs, slab, kCell, kCell, count * kHkvPage, cudaMemcpyHostToDevice));
-    ck(cudaStreamSynchronize(nullptr));
-    return bytes;
 }
 
 // Adjacent K and V in each layer, all global layers interleaved by position.
@@ -344,7 +275,7 @@ void Archive::reset() {
     refresh_at = 0;
     active.clear();
     observed = 0;
-    written = read = 0;
+    written = read = prefetched = 0;
     reusable = false;
     pending = false;
     question_at = anchored_at = 0;
@@ -361,13 +292,13 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
     const int samples = seal_only ? 0 : std::min(kHkvProbeSamples, observed);
     const auto rare = seal_only ? std::vector<int>{} : novelty(history, pages);
     std::vector<float> host((size_t) samples * pages * kMaxHeads);
-    Slab slab(!ram);
+    ArchiveIo io(*this, stream);
     std::vector<const SegKv*> globals;
     for (const auto& c : layers)
         if (c.probes) globals.push_back(&c);
     require(!globals.empty(), "hkv-nvme: missing global layers");
     const auto& first = *globals.front();
-    layer_bytes = (uint64_t) (first.cap / kHkvPage) * kPageBytes;
+    layer_bytes = (uint64_t) (first.cap / kHkvPage) * page_bytes();
     if (!ram) {
         fd = platform::open_scratch_unbuffered();
         require(fd >= 0, "hkv-nvme: private direct-I/O scratch file unavailable");
@@ -377,6 +308,10 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         require(c.cs == (int64_t) globals.size() * kCell && c.vcs == c.cs &&
                     c.v == static_cast<uint8_t*>(c.k) + kCell / 2 &&
                     c.k == static_cast<uint8_t*>(first.k) + i * kCell, "hkv-nvme: unsupported cache layout");
+        if (!ram) {
+            io.transfer(c, i * layer_bytes, prefix, true);
+            written += disk_bytes(prefix);
+        }
         hkv_index(c, 0, pages, stream);
         if (!seal_only) {
             hkv_probe(c, pages, observed, false, scores, stream);
@@ -384,10 +319,6 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         }
         ck(cudaStreamSynchronize(st));
         if (!seal_only) active.push_back(rank_pages(host, pages, samples, rare));
-        if (!ram) {
-            transfer(c, fd, i * layer_bytes, slab.data(), prefix, true);
-            written += prefix * kCell;
-        }
     }
     if (!ram) require(platform::sync_fd(fd), "hkv-nvme: archive sync failed");
     cold = prefix;
@@ -395,8 +326,8 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         if (ram) {
             set_view(*globals[i], shift(), active[i], st);
         } else {
-            page_in(*globals[i], fd, i * layer_bytes, slab.data(), active[i]);
-            read += (uint64_t) retained * kCell;
+            io.page_in(*globals[i], i * layer_bytes, active[i]);
+            read += disk_bytes(retained);
         }
     }
     if (!ram) move_tail(first, cold, pos, false, st);
@@ -412,7 +343,7 @@ void Archive::roll(const std::vector<SegKv>& layers, int64_t pos, void* stream) 
     if (append <= 0) return;
     const auto st = (cudaStream_t) stream;
     ck(cudaStreamSynchronize(st));
-    Slab slab(!ram);
+    ArchiveIo io(*this, stream);
     size_t i = 0;
     const SegKv* first = nullptr;
     for (const auto& c : layers) {
@@ -421,15 +352,15 @@ void Archive::roll(const std::vector<SegKv>& layers, int64_t pos, void* stream) 
         SegKv src = c;
         src.k = static_cast<uint8_t*>(c.k) + (ram ? cold : retained) * c.cs;
         src.boxes = static_cast<uint8_t*>(c.boxes) + (cold / kHkvPage) * 2 * 2 * kHeadDim * sizeof(uint16_t);
+        if (!ram) io.transfer(src, i * layer_bytes + disk_bytes(cold), append, true);
         hkv_index(src, 0, (int) (append / kHkvPage), stream);
         ck(cudaStreamSynchronize(st));
         if (ram) set_view(c, shift() + append, active.at(i), st);
-        else transfer(src, fd, i * layer_bytes + cold * kCell, slab.data(), append, true);
         ++i;
     }
     if (!ram) {
         require(first && platform::sync_fd(fd), "hkv-nvme: archive extension failed");
-        written += i * append * kCell;
+        written += i * disk_bytes(append);
         move_tail(*first, retained + append, retained + pos - cold, false, st);
     }
     cold += append;
@@ -439,7 +370,7 @@ void Archive::refresh(const std::vector<SegKv>& layers, int64_t pos, void* strea
     const auto st = (cudaStream_t) stream;
     const int pages = (int) (cold / kHkvPage);
     std::vector<float> host((size_t) pages * kMaxHeads);
-    Slab slab(!ram);
+    ArchiveIo io(*this, stream);
     size_t i = 0;
     for (const auto& c : layers) {
         if (!c.probes) continue;
@@ -454,8 +385,8 @@ void Archive::refresh(const std::vector<SegKv>& layers, int64_t pos, void* strea
             if (ram) {
                 set_view(c, shift(), current, st);
             } else {
-                page_in(c, fd, i * layer_bytes, slab.data(), ids, slot);
-                read += (uint64_t) kSwap * kPageBytes;
+                io.page_in(c, i * layer_bytes, ids, slot);
+                read += kSwap * page_bytes();
             }
         }
         ++i;
@@ -468,14 +399,14 @@ void Archive::expand(const std::vector<SegKv>& layers, int64_t pos, void* stream
     const auto st = (cudaStream_t) stream;
     ck(cudaStreamSynchronize(st));
     require(cold > 0 && fd >= 0, "hkv-nvme: missing archive");
-    Slab slab;
+    ArchiveIo io(*this, stream);
     uint64_t offset = 0;
     const int64_t wanted = std::min(cold, (pos + kHkvPage - 1) / kHkvPage * kHkvPage);
     for (const auto& c : layers) {
         if (!c.probes) continue;
         if (!offset) move_tail(c, cold, pos, true, st);
-        transfer(c, fd, offset, slab.data(), wanted, false);
-        read += wanted * kCell;
+        io.transfer(c, offset, wanted, false);
+        read += disk_bytes(wanted);
         offset += layer_bytes;
     }
     reset();
@@ -498,17 +429,18 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
     const int count = std::min(kHkvProbeSamples, samples);
     const auto rare = count ? novelty(history, pages) : std::vector<int>{};
     std::vector<float> host((size_t) count * pages * kMaxHeads);
-    Slab slab;
+    ArchiveIo io(*this, stream);
     active.clear();
     anchored_at = 0;
     pending = false;
+    const size_t globals = std::count_if(layers.begin(), layers.end(), [](const auto& c) { return c.probes != nullptr; });
     size_t i = 0;
     for (int l = 0; l < (int) layers.size(); ++l) {
         const auto& c = layers[l];
         if (!c.probes) continue;
         require(end <= c.cap && c.cs == c.vcs && c.v == static_cast<uint8_t*>(c.k) + kCell / 2,
                 "hkv-stream: unsupported cache layout");
-        if (!i) layer_bytes = (uint64_t) (c.cap / kHkvPage) * kPageBytes;
+        if (!i) layer_bytes = (uint64_t) (c.cap / kHkvPage) * page_bytes();
         auto* full = static_cast<uint8_t*>(scratch);
         auto* local = static_cast<uint8_t*>(c.k);
         SegKv dense = c;
@@ -517,13 +449,20 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
         dense.cs = dense.vcs = kCell;
         dense.cap = end;
         if (cold) {
-            transfer(dense, fd, i * layer_bytes, slab.data(), cold, false);
-            read += cold * kCell;
+            io.transfer(dense, i * layer_bytes, cold, false);
+            read += disk_bytes(cold);
+            if (i + 1 < globals) io.prefetch((i + 1) * layer_bytes, cold);
         }
         if (start > cold)
             ck(cudaMemcpy2DAsync(full + cold * kCell, kCell, local + (cold ? retained * c.cs : 0), c.cs,
                                  kCell, start - cold, cudaMemcpyDeviceToDevice, st));
         forward(l, dense);
+        // Score the same values that a later page fault will supply.
+        SegKv part = dense;
+        part.k = full + cold * kCell;
+        part.cap -= cold;
+        io.transfer(part, i * layer_bytes + disk_bytes(cold), prefix - cold, true);
+        written += disk_bytes(prefix - cold);
         const int first = (int) (cold / kHkvPage);
         hkv_index(dense, first, pages - first, stream);
         if (count) {
@@ -533,10 +472,6 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
         ck(cudaMemcpy2DAsync(local + retained * c.cs, c.cs, full + prefix * kCell, kCell, kCell,
                              end - prefix, cudaMemcpyDeviceToDevice, st));
         ck(cudaStreamSynchronize(st));
-        SegKv part = dense;
-        part.k = full + cold * kCell;
-        transfer(part, fd, i * layer_bytes + cold * kCell, slab.data(), prefix - cold, true);
-        written += (prefix - cold) * kCell;
         if (count) {
             active.push_back(rank_pages(host, pages, count, rare));
             const auto& ids = active.back();
@@ -561,7 +496,7 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
 
 // Explicit conversation export is separate from resuming the in-place prefix.
 // Materialize just this layer, leaving both the live view and the file intact.
-SegKv Archive::snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* scratch, void* stream) const {
+SegKv Archive::snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* scratch, void* stream) {
     require(streaming && cold && fd >= 0 && c.probes && pos <= c.cap, "hkv-stream: invalid snapshot");
     const auto st = (cudaStream_t) stream;
     ck(cudaStreamSynchronize(st));
@@ -569,9 +504,9 @@ SegKv Archive::snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* s
     dense.k = scratch;
     dense.v = static_cast<uint8_t*>(scratch) + kCell / 2;
     dense.cs = dense.vcs = kCell;
-    Slab slab;
+    ArchiveIo io(*this, stream);
     const int64_t wanted = std::min(cold, (pos + kHkvPage - 1) / kHkvPage * kHkvPage);
-    transfer(dense, fd, index * layer_bytes, slab.data(), wanted, false);
+    io.transfer(dense, index * layer_bytes, wanted, false);
     if (pos > cold) {
         ck(cudaMemcpy2DAsync(static_cast<uint8_t*>(scratch) + cold * kCell, kCell,
                              static_cast<uint8_t*>(c.k) + retained * c.cs, c.cs, kCell, pos - cold,
@@ -590,7 +525,7 @@ void Archive::rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream
         const auto st = (cudaStream_t) stream;
         ck(cudaStreamSynchronize(st));
         const int64_t cells = std::min(cold, (pos + kHkvPage - 1) / kHkvPage * kHkvPage) - prefix;
-        Slab slab;
+        ArchiveIo io(*this, stream);
         size_t i = 0;
         for (auto c : layers) {
             if (!c.probes) continue;
@@ -598,8 +533,8 @@ void Archive::rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream
             // interleaved layers together before filling the missing pages.
             if (!i && pos > cold) move_tail(c, retained + cells, retained + pos - prefix, true, st);
             c.k = static_cast<uint8_t*>(c.k) + retained * c.cs;
-            transfer(c, fd, i++ * layer_bytes + prefix * kCell, slab.data(), cells, false);
-            read += cells * kCell;
+            io.transfer(c, i++ * layer_bytes + disk_bytes(prefix), cells, false);
+            read += disk_bytes(cells);
         }
         cold = prefix;
         anchored_at = 0;
@@ -615,15 +550,15 @@ void Archive::begin_turn(const std::vector<SegKv>& layers, const std::vector<int
     if (anchored_at != cold) {
         ck(cudaStreamSynchronize((cudaStream_t) stream));
         const auto fixed = anchors(history, (int) (cold / kHkvPage));
-        Slab slab(true, fixed.size() * kPageBytes);
+        ArchiveIo io(*this, stream, (int) fixed.size());
         const auto old = std::move(active);
         active.clear();
         const std::vector<int> empty;
         for (const auto& c : layers) {
             if (!c.probes) continue;
             const size_t i = active.size();
-            read += remap(c, fd, i * layer_bytes, slab.data(), (int) (cold / kHkvPage),
-                          i < old.size() ? old[i] : empty, fixed, overlay);
+            read += io.remap(c, i * layer_bytes, (int) (cold / kHkvPage),
+                             i < old.size() ? old[i] : empty, fixed, overlay);
             active.emplace_back(kKeep, -1);
             std::copy(fixed.begin(), fixed.end(), active.back().begin() + overlay);
         }
@@ -658,7 +593,7 @@ void Archive::finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* s
     const auto matched = matches(history, (int) cold, question_at, pos);
     const int samples = std::min(kHkvProbeSamples / 2, std::max(rows, 1));
     std::vector<float> host((size_t) 2 * samples * pages * kMaxHeads);
-    Slab slab;
+    ArchiveIo io(*this, stream);
     size_t i = 0;
     ck(cudaStreamSynchronize(st));
     for (const auto& c : layers) {
@@ -671,7 +606,7 @@ void Archive::finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* s
         auto& current = active.at(i);
         const auto ids = turn_pages(host, pages, samples, current, matched);
         if (!std::equal(ids.begin(), ids.end(), current.begin())) {
-            read += remap(c, fd, i * layer_bytes, slab.data(), pages, current, ids, 0);
+            read += io.remap(c, i * layer_bytes, pages, current, ids, 0);
             std::copy(ids.begin(), ids.end(), current.begin());
         }
         ++i;

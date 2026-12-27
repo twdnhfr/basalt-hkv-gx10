@@ -151,7 +151,8 @@ bool Session::init(std::string& err) {
     const bool disk = disk_kv(m_.kv_type()) && m_.context() >= kHkvArchiveMin;
     const bool indexed = indexed_kv(m_.kv_type()) && m_.context() >= kHkvArchiveMin;
     archive_.ram = indexed && !disk;
-    archive_.streaming = indexed && m_.kv_type() == KvType::HkvStream;
+    archive_.streaming = indexed && streamed_kv(m_.kv_type());
+    archive_.compressed = indexed && m_.kv_type() == KvType::HkvStreamI8;
     if (indexed) archive_.scores = (float*) alloc(kHkvProbeSamples * (m_.context() / kHkvPage) * kMaxHeads * sizeof(float), ok);
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped

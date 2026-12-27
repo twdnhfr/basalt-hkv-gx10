@@ -29,7 +29,7 @@ constexpr int kChunk = 2048;
 // transition. Later layers share one chronological KV staging range.
 constexpr int kStreamLimit = kHkvArchiveMin + kChunk;
 inline int64_t pool_positions(KvType kv, int64_t context) {
-    return kv == KvType::HkvStream ? std::min<int64_t>(context, kStreamLimit) : context;
+    return streamed_kv(kv) ? std::min<int64_t>(context, kStreamLimit) : context;
 }
 inline int sweep_rows(int64_t length) {
     // Budget the residual rows alongside a complete final layer.

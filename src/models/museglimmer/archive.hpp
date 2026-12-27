@@ -17,6 +17,7 @@ struct Archive {
     static constexpr int overlay = kHkvKeep / 4;
     bool ram = false;
     bool streaming = false;
+    bool compressed = false;  // INT8 in the anonymous file, FP16 in the working set
     bool reusable = false;  // a decode or checkpoint marked the end of the original read
     bool pending = false;
     int64_t anchored_at = 0;
@@ -29,7 +30,9 @@ struct Archive {
     int64_t refresh_at = 0;
     std::vector<std::vector<int>> active;
     float* scores = nullptr;
-    uint64_t written = 0, read = 0;
+    uint64_t written = 0, read = 0, prefetched = 0;
+    uint64_t page_bytes() const { return (compressed ? kHkvPackedCell : kHkvCellBytes) * kHkvPage; }
+    uint64_t disk_bytes(int64_t cells) const { return (uint64_t) (cells / kHkvPage) * page_bytes(); }
     Archive() = default;
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;
@@ -58,7 +61,7 @@ struct Archive {
     void sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end, void* scratch, int samples,
                const std::vector<int32_t>& history, void* stream, const std::function<void(int, SegKv)>& forward);
     void rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream);
-    SegKv snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* scratch, void* stream) const;
+    SegKv snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* scratch, void* stream);
     void begin_turn(const std::vector<SegKv>& layers, const std::vector<int32_t>& history, void* stream);
     int first_anchor(const std::vector<int32_t>& history, const int32_t* tokens, int rows) const;
     void finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* stream, const std::vector<int32_t>& history = {});

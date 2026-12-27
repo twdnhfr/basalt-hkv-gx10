@@ -48,12 +48,14 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
-// The HKV readers use FP16 cells and index only global layers.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Hkv = 4, HkvDisk = 5, HkvStream = 6 };
-constexpr bool disk_kv(KvType t) { return t == KvType::HkvDisk || t == KvType::HkvStream; }
+// The HKV readers use FP16 attention and index only global layers.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Hkv = 4, HkvDisk = 5, HkvStream = 6, HkvStreamI8 = 7 };
+constexpr bool streamed_kv(KvType t) { return t == KvType::HkvStream || t == KvType::HkvStreamI8; }
+constexpr bool disk_kv(KvType t) { return t == KvType::HkvDisk || streamed_kv(t); }
 constexpr bool indexed_kv(KvType t) { return t == KvType::Hkv || disk_kv(t); }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
+    if (t == KvType::HkvStreamI8) return "hkv-stream-int8";
     if (t == KvType::HkvStream) return "hkv-stream";
     if (t == KvType::HkvDisk) return "hkv-nvme";
     return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : t == KvType::Hkv ? "hkv" : "fp16";
@@ -66,7 +68,7 @@ constexpr KvType layer_kv(KvType t, bool window) { return indexed_kv(t) || (t ==
 __host__ __device__
 #endif
 constexpr int kv_elem_bytes(KvType t) {
-    return t == KvType::F16 || t == KvType::Hkv || t == KvType::HkvDisk || t == KvType::HkvStream ? 2 : 1;
+    return t == KvType::F16 || t == KvType::Hkv || t == KvType::HkvDisk || t == KvType::HkvStream || t == KvType::HkvStreamI8 ? 2 : 1;
 }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale

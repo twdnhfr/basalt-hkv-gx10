@@ -1,6 +1,7 @@
 // Two interleaved global layers and an untouched window. Check the probe scores, anonymized
 // direct-I/O archive, selected cells, simulated page release, refresh and expansion.
 #include "models/museglimmer/archive.hpp"
+#include "models/museglimmer/archive_io.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_fp16.h>
@@ -283,13 +284,23 @@ int main(int argc, char** argv) try {
         layers[l * 2] = {k, k + 512, N + T, stride, stride, boxes.p + l * box_bytes, (float*)query.p};
     }
     mg::Archive archive;
+    archive.compressed = argc == 2 && !std::strcmp(argv[1], "--int8");
+    const uint64_t file_stride = archive.compressed ? 2 * mg::kHkvPackedCell : stride;
+    if (archive.compressed) {
+        // Compare file traffic and every subsequent view against a single
+        // reconstruction, including re-archiving pages after a rewind.
+        Buffer payload((N + T) * mg::kHkvPackedCell);
+        for (int l : {0, 2}) mg::hkv_seal_i8(layers[l], payload.p, N + T, nullptr);
+        ck(cudaMemcpy(gold.data(), pool.p, gold.size(), cudaMemcpyDeviceToHost));
+        archive.streaming = true;
+    }
     archive.scores = (float*) scores.p;
     archive.observed = NQ;
     archive.observed_at = N;
     probes(layers.front(), archive.scores, q, gold);
     if (argc == 2 && !std::strcmp(argv[1], "--bench")) profile(layers.front());
     archive.pack(layers, N, nullptr);
-    check(archive.written == (uint64_t) archive.cold * stride && archive.read == (uint64_t) mg::Archive::retained * stride,
+    check(archive.written == archive.cold * file_stride && archive.read == mg::Archive::retained * file_stride,
           "unexpected direct-I/O size");
     verify(gold, pool.p, archive, N);
     const auto cutoff = (N - archive.shift()) * stride;
@@ -323,13 +334,15 @@ int main(int argc, char** argv) try {
     };
     apply(N, N + 2048, 0);
     apply(N + 2048, N + T, NQ);
+    check(archive.prefetched > 0 && archive.prefetched + mg::kHkvBatchPages * archive.page_bytes() == archive.read,
+          "prefetched pages were skipped or counted twice");
     verify(gold, pool.p, archive, N + T);
     const int shallow = (int) archive.cold + 143;
     const auto old_cut = archive.cold;
     const auto earlier = archive.read;
     archive.rewind(layers, shallow, nullptr);
     check(shallow - archive.cold >= mg::kHkvRecent, "shallow rewind lost its recent prefix");
-    check(archive.read - earlier == (uint64_t) (old_cut - archive.cold) * stride, "reloaded live cells");
+    check(archive.read - earlier == (old_cut - archive.cold) * file_stride, "reloaded live cells");
     archive.begin_turn(layers, {}, nullptr);
     archive.finish_turn(layers, shallow, nullptr);
     verify(gold, pool.p, archive, shallow);
@@ -337,7 +350,7 @@ int main(int argc, char** argv) try {
     const auto written = archive.written;
     const auto before = archive.read;
     archive.rewind(layers, 65536, nullptr);
-    check(archive.read - before == mg::kHkvRecent * stride, "a rewind read more than its suffix");
+    check(archive.read - before == mg::kHkvRecent * file_stride, "a rewind read more than its suffix");
     archive.begin_turn(layers, {}, nullptr);
     check(archive.pending && archive.skip() == mg::Archive::overlay * page, "old overlay visible");
     // A small number of repeated phrases fit a refresh. Common boilerplate
@@ -357,7 +370,7 @@ int main(int argc, char** argv) try {
     archive.observed = NQ;
     archive.finish_turn(layers, 65536, nullptr);
     verify(gold, pool.p, archive, 65536);
-    check(archive.read - anchors_read == (uint64_t) mg::Archive::overlay * page * stride, "wrong overlay read size");
+    check(archive.read - anchors_read == mg::Archive::overlay * page * file_stride, "wrong overlay read size");
     const auto same_read = archive.read;
     archive.begin_turn(layers, {}, nullptr);
     archive.observed = NQ;
@@ -386,6 +399,22 @@ int main(int argc, char** argv) try {
     archive.expand(layers, N + T, nullptr);
     ck(cudaMemcpy(copy.data(), pool.p, copy.size(), cudaMemcpyDeviceToHost));
     check(copy == gold, "extending the rewound prefix changed its cells");
+    archive.fd = basalt::platform::open_scratch_unbuffered();
+    check(archive.fd >= 0, "missing empty control file");
+    bool failed = false;
+    try {
+        mg::ArchiveIo io(archive, nullptr);
+        io.prefetch(0, page);
+        io.transfer(layers.front(), 0, page, false);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    check(failed, "a failed read-ahead silently supplied a page");
+    {
+        mg::ArchiveIo io(archive, nullptr);
+        io.prefetch(0, page);  // cancellation must join the pending read
+    }
+    archive.reset();
     std::puts("ok archive cells, page-in, new tail, refresh and byte-exact restore");
     return 0;
 } catch (const std::exception& e) {
