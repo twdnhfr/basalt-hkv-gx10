@@ -3,10 +3,12 @@ recipient blocks parsed into reasoning, content and Atem tool calls, whole and s
 Test cases follow PierpaoloPernici's community port."""
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import dialect_for
 from serve.models.museglimmer import EOM, EOT, END_TEXT, IMAGE_PAD, MESSAGE, START, VIDEO_PAD, GlimmerParser, MuseGlimmer
+from serve.service_think import ServiceThink
 from serve.tests.support import merged
 
 TEMPLATE = (Path(__file__).resolve().parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
@@ -70,6 +72,19 @@ class Template(unittest.TestCase):
 
 
 class Controls(unittest.TestCase):
+    def test_force_after_text_opens_a_new_assistant_message(self):
+        svc = ServiceThink()
+        svc.dialect = MuseGlimmer()
+        svc.tok = SimpleNamespace(encode=lambda text, parse_special: list(text))
+        opening = svc.dialect.forced_opening("get_weather")
+        for state in ("content", "between"):
+            extra, count, pending, stop = svc._continuation(
+                ended_thinking=False, wrap=False, resumed=False, quoted=False, force=opening, room_left=300,
+                parser=SimpleNamespace(state=state), tail="", n=1, thought=0, thinking_n=0, looped=False,
+                asked=False, reopened=False, loop_reason="", run_n=1, marker="")
+            close = EOM + START + "assistant" if state == "content" else ""
+            self.assertEqual(("".join(extra), count, pending, stop), (close + opening, len(close), None, None))
+
     def test_forced_opening_parses_as_a_call(self):
         d = MuseGlimmer()
         opening = d.forced_opening("get_weather")

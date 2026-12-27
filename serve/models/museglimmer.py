@@ -237,6 +237,8 @@ class _Renderer:
 class MuseGlimmer(Dialect):
     name = "museglimmer"
     stop_texts = (EOT, END_TEXT)
+    # A forced recipient needs a fresh message even when the model has already opened a text block.
+    thinks_in_blocks = True
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
     answer_lead = ""

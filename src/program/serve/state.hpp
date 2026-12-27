@@ -129,6 +129,14 @@ public:
     }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
+    // The request header and all its solo and batched windows share one
+    // output buffer, including when a stop arrives between two rounds.
+    static std::FILE* draft_log() {
+        const auto& path = basalt::core::diagnostics().draft_log;
+        if (path.empty()) return nullptr;
+        static std::FILE* const file = basalt::platform::open_file_utf8(path, "a");
+        return file;
+    }
     int execute();
     Flow dispatch();
     int run_requests();
