@@ -30,6 +30,24 @@ as `hkv-nvme`. A fresh text prompt uses the original chunk boundaries, activatio
 attention. The native stream test compares every saved global cell and the first logit vector against
 `hkv-nvme`, including a short A16 tail. That reference already uses sparse attention during generation.
 
+`hkv-stream-int8` reduces file traffic by quantizing only sealed global pages. Each group of 64
+FP16 values shares its absolute peak. The encoder rounds to the nearest signed code between -127
+and 127. The working set and page summaries use the same FP16 reconstruction that later reads
+produce. The active GPU cache, recent suffix and sliding windows still use FP16. This differs from
+`--kv int8`, which also quantizes live cells and window rings.
+
+Loss can start during the first long prompt. Earlier pages may be reconstructed before later rows
+read them. Memory availability can change the tile boundaries and thus which rows see a quantized
+prefix. Rewinding after a long continuation can expose quantization of a formerly live page. Compare
+the same input IDs and window schedule when evaluating the effect.
+
+On the GX10 with a modified Muse Glimmer 1.5 30B pack, both streaming readers recovered all 20
+sampled seven-digit values from 500 records in a 65,536-token document. The full 16-token greedy
+outputs matched between readers for 18 of 20 questions with drafting off. A separate INT8 chat
+with 1,044,452 input tokens and a draft window of 16 recovered two codes on the first turn and the
+other six on the second. These are targeted retrieval checks. They do not measure unrestricted
+long-context generation quality.
+
 When resuming an archived prefix, attention during the new prompt can exclude earlier pages. Query scores
 from box endpoints and midpoints guide that choice. Neither channel guarantees recall. A missed page can
 change the new hidden states even if a later refresh retrieves it. The short quality suite runs below the

@@ -8,7 +8,7 @@ dependency or trained admission gate.
 
 ## Running
 
-Build the Muse-only target with the [standard build](../building.md). All three opt-in cache modes use the
+Build the Muse-only target with the [standard build](../building.md). All four opt-in cache modes use the
 same model pack. The server marks them as lossy.
 
 ```sh
@@ -26,6 +26,8 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --kv hkv --max-context 1048576 --spec
   when the archive closes. A new prompt can require enough memory to restore all FP16 cells.
 * `--kv hkv-stream` uses the same disk requirements. For long text prompts it stages one global layer
   at a time. It keeps the file open during follow-up questions about the live prefix.
+* `--kv hkv-stream-int8` uses that reader with [lossy INT8 pages](../precision/museglimmer.md#streamed-kv).
+  Device-side attention consumes reconstructed FP16 cells.
 
 ## Data flow
 
@@ -46,8 +48,8 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --kv hkv --max-context 1048576 --spec
    that every true maximum is kept. A different window size or a different number of accepted draft tokens can
    change which root query is observed. Compare identical window schedules when testing reader parity.
 5. The RAM reader resolves positions from the table inside the existing tensor-core tile load. The SSD readers
-   physically places the selected cells in the same order, rebases only the global positions and the global
-   draft tree, and unmaps the unused extent. Both views keep the same reduction order on the same pages.
+   place the selected cells in the same order, rebase only the global positions and the global draft tree,
+   and unmap the unused extent. Both views keep the same reduction order on the same pages.
    With `hkv` and `hkv-nvme`, a follow-up prompt restores dense attention. This cannot undo differences
    in tokens or hidden states already produced by sparse decoding.
 
@@ -65,12 +67,31 @@ next group. Residuals stay in FP32 across groups. Only the last chunks that can 
 need draft accumulators. A short piece still uses the regular A16 window. The final selection probes the
 actual keys of each layer before the staging buffer is released.
 
-The scratch allocation is `length × 1,024 + (budgeted rows + draft rows) × embedding width × 4` bytes
-in addition to the compact pool and persistent index. The final layer budget allows up to 49,152 residual
-rows. Tiles are planned from the end and executed in chronological order. Earlier tiles can put more
-rows in the space reserved for future KV cells. Each tile reads the older prefix again from the SSD.
-The SSD traffic can greatly exceed the file size. The temporary file still needs up to 13 GiB, and
-neither memory nor computation stays constant as the context grows.
+The load plan budgets `length × 1,024 + (residual rows + draft rows) × embedding width × 4` bytes
+for staging, with up to 49,152 residual rows. The compact pool, index and optional 4.5 MiB INT8
+conversion buffer are separate. After releasing the dense prefix, the reader checks the room left
+after model reserves. It can grow the staging allocation up to twice its initial budget, limited
+by the rest of the prompt, one eighth of that room and a 4 GiB target for combined global KV
+allocations. The initial budget remains the floor and is retried if the larger allocation fails.
+The target excludes weights, local rings, general model scratch and host buffers.
+
+Tiles are planned from the end and executed in chronological order. Earlier tiles can reuse the
+space reserved for future KV cells. Each tile reads the older prefix again from the SSD. The SSD
+traffic can greatly exceed the file size. Neither memory nor computation stays constant as context grows.
+
+### Background reads
+
+The streaming readers adapt the [asynchronous prefetch idea from HorizonKV 0.4.1](https://github.com/ashhart/HKV/blob/v0.4.1/horizonkv/direct_io.py#L393-L427)
+to the native anonymous file. One worker reads the next slab of up to 128 pages while the current
+one transfers to the GPU. It can fetch the first slab of the next global layer during computation.
+For a question, reads of missing pages overlap the copying of existing pages. A refresh queues
+one layer's selected pages during scoring of the next. The worker has no CUDA state and is joined
+on all exits. Prefetched bytes are a subset of read bytes. The counter measures successful queued
+reads and makes no claim about time saved.
+
+Each INT8 page contains 64 records of 576 bytes. Each record stores 512 codes and eight slots
+of eight bytes each for FP16 peaks with zero padding. Pages remain aligned for direct I/O.
+The reader seals complete pages only and reports the numbers of sealed and live positions separately.
 
 ## Resuming a question
 
@@ -119,7 +140,8 @@ build/museglimmer_hkv_archive_test --bench
 ```
 
 The parity test compares the indirect reader with a materialized view and double-precision masked attention.
-The archive test checks page scores, direct I/O, a rolling continuation and byte-exact restoration.
+The archive tests check page scores, direct I/O, failed reads, a rolling continuation and byte-exact
+restoration of the stored representation. They also compare INT8 packing against a double reference.
 The model tests check released pool bytes, a second turn, slot reuse and batch versus solo logits. The
 stream test also compares FP16 cells and first logits, then checks long branches and conversation import.
 Check that all hardware tests actually ran. The microbenchmarks reuse one layer's data and report effective logical

@@ -7,8 +7,8 @@ for **Muse Glimmer 1.5** on a single NVIDIA Blackwell GPU. It builds on
 
 For long prompts, the decoder reads selected pages of the key/value cache on each step. The RAM
 reader keeps the entire archive in memory. The NVMe readers move older pages to a temporary file.
-The experimental `hkv-stream` reader also stages one global layer at a time during long text ingest
-and reuses archived pages across questions. **Page selection is lossy** and can change the answer.
+The experimental streaming readers stage one global layer at a time during long text ingest
+and reuse archived pages across questions. **Page selection and optional INT8 storage are lossy.**
 
 [Build and run](#build-and-run) · [GX10 results](docs/benchmarks/muse-hkv.md) ·
 [Architecture](docs/architecture/muse-hkv.md) · [Tests](#check-the-port) · [Upstream README](README.basalt.md)
@@ -35,7 +35,8 @@ with HKV RAM. The GPU power limit was unavailable.
 | `--kv fp16` | Basalt's default. Every global key and value stays available to attention. |
 | `--kv hkv` | Keep the FP16 archive in RAM. The GPU follows a page table to read the selected subset. |
 | `--kv hkv-nvme` | Keep selected pages in RAM and move older FP16 cells to a private, temporary file on the SSD. |
-| `--kv hkv-stream` | Reduce peak memory during ingest. Reuse the SSD file and select pages while reading a follow-up. |
+| `--kv hkv-stream` | Use adaptive staging, background reads and an FP16 archive for the live conversation. |
+| `--kv hkv-stream-int8` | Use the same streaming reader with a smaller, lossy INT8 archive. Keep FP16 attention and recent cells. |
 
 With at least 65,536 completed prefix positions and usable query observations, HKV selects pages for
 the 13 global layers. The 39 sliding-window layers keep their usual rings. Keep the same drafting and
@@ -62,10 +63,10 @@ count it only once. The RAM reader adds about 253 MiB to the full cache. The NVM
 during ingest still includes the full cache. A new prompt can require restoring all cells.
 The working set changes as the continuation grows.
 
-The [streamed reader](docs/architecture/muse-hkv.md#streamed-text-ingest) trades extra SSD reads on
-the first long request for a smaller peak during ingest. It keeps the same FP16 archive format and
-decode budget. It can miss evidence when a follow-up needs a page it did not select. A conversation
-export can still allocate a full host copy.
+The [streaming readers](docs/architecture/muse-hkv.md#streamed-text-ingest) use spare memory to
+reduce repeated SSD reads during ingest. The optional INT8 file uses 36 KiB per page versus 64 KiB
+for FP16. Both use the same number of active pages during decode. A follow-up can miss evidence,
+and exporting a conversation can still allocate a full host copy.
 
 ## Build and run
 
@@ -81,10 +82,11 @@ bin/basalt serve "$MODEL" --host 127.0.0.1 --port 8080 --alias muse-hkv-test \
   --kv hkv --max-context 1048576 --spec 16 --max-running 1
 ```
 
-For streamed ingest use `--kv hkv-stream --kv-pool on --max-running 1`. For the original NVMe reader
+For streamed ingest use `--kv hkv-stream --kv-pool on --max-running 1`. To opt into [archive
+quantization](docs/precision/museglimmer.md#streamed-kv), replace `hkv-stream` with `hkv-stream-int8`. For the original NVMe reader
 use `--kv hkv-nvme --kv-pool on --max-running 1`. Set `TMPDIR` to a private directory
 on the intended SSD before starting the process. Allow at least 13 GiB of free space for the archive
-at maximum context, plus headroom. Both need Linux direct I/O, anonymous temporary files and
+at maximum context with FP16 or 7.32 GiB with INT8, plus headroom. All three need Linux direct I/O, anonymous temporary files and
 CUDA virtual memory management. The archive contains model state. See [handling sensitive data](SECURITY.md).
 
 ## Check the port
@@ -98,7 +100,7 @@ cmake --build build --parallel 8 --target museglimmer_hkv_parity museglimmer_hkv
 BASALT_MUSEGLIMMER_PACK="$MODEL" ctest --test-dir build -R '^museglimmer_hkv_' --output-on-failure
 ```
 
-Check that all five tests ran. CTest can report skips when a GPU, model pack or direct I/O is unavailable.
+Check that all seven tests ran. CTest can report skips when a GPU, model pack or direct I/O is unavailable.
 The [retrieval cases](tests/models/museglimmer/retrieval) exercise a running server instead.
 The [validation notes](docs/benchmarks/muse-hkv.md#validation) include a known discrepancy in the
 upstream drafter test with the modified pack.

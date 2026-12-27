@@ -59,9 +59,10 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `hkv` | 13 KiB plus index | FP16 archive with a selective RAM view for decode |
 | `hkv-nvme` | 13 KiB during prefill plus index | FP16 pages on local storage with a compact decode cache |
 | `hkv-stream` | 13 KiB archived, 1 KiB per staged position plus working buffers | Layer-wise FP16 staging and selective follow-up reads |
+| `hkv-stream-int8` | 7.3125 KiB archived, 1 KiB per staged position plus working buffers | 36 KiB per 64-position page on disk, FP16 working set |
 
 The [HorizonKV readers](../architecture/muse-hkv.md) are experimental and can change model output.
-They require a single GPU. Both disk readers also require one slot and a growable pool.
+They require a single GPU. All disk readers also require one slot and a growable pool.
 
 `nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
 tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A
