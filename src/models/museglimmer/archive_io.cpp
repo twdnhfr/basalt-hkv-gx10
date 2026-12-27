@@ -147,18 +147,38 @@ void ArchiveIo::transfer(SegKv c, uint64_t off, int64_t cells, bool write) {
 
 void ArchiveIo::page_in(SegKv c, uint64_t off, const std::vector<int>& ids, int slot) {
     const size_t size = a_.page_bytes();
+    finish_pages();
+    // At refresh time let one layer's page faults overlap scoring the next.
+    const bool deferred = a_.streaming && ids.size() <= kHkvBatchPages;
     for (int start = 0; start < (int) ids.size();) {
         const int n = std::min(kHkvBatchPages, (int) ids.size() - start);
         auto* host = primary_.data(n * size);
+        std::vector<Span> requests;
         for (int i = 0; i < n;) {
             int run = 1;
             while (i + run < n && ids[start + i + run] == ids[start + i] + run) ++run;
-            need(platform::pread_all(a_.fd, host + i * size, run * size, off + ids[start + i] * size));
+            const Span r{host + i * size, off + ids[start + i] * size, run * size};
+            if (deferred) requests.push_back(r);
+            else need(platform::pread_all(a_.fd, r.dst, r.bytes, r.offset));
             i += run;
         }
-        load(advance(c, (slot + start) * kHkvPage), host, n);
+        auto dst = advance(c, (slot + start) * kHkvPage);
+        if (deferred) {
+            target_ = dst;
+            queued_pages_ = n;
+            submit(std::move(requests));
+        } else {
+            load(dst, host, n);
+        }
         start += n;
     }
+}
+
+void ArchiveIo::finish_pages() {
+    if (!queued_pages_) return;
+    finish();
+    load(target_, primary_.data(queued_pages_ * a_.page_bytes()), queued_pages_);
+    queued_pages_ = 0;
 }
 
 // Assemble all hits in a disjoint buffer before changing the view. While

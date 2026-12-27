@@ -97,19 +97,20 @@ void batch_test(const char* pack) {
 
 // Compare the staged prefill to the previous NVMe reader, then ask two
 // different questions at the same checkpoint and branch back to the first.
-void stream_test(const char* pack) {
+void stream_test(const char* pack, bool compressed) {
     constexpr int boundary = 65536 + 2048;
-    constexpr int n = boundary + 4 * 2048 + 7;
+    constexpr int n = boundary + 13 * 2048 + 7;
     std::vector<core::ConversationKv> reference;
     std::vector<float> logits;
     uint64_t full = 0;
     for (bool streamed : {false, true}) {
+        if (compressed && !streamed) continue;
         auto adapter = models::museglimmer::make_adapter();
         model::LoadRequest req;
         req.max_context = 131072;
         req.paths = {pack};
         req.sessions = 1;
-        req.kv = streamed ? "hkv-stream" : "hkv-nvme";
+        req.kv = compressed ? "hkv-stream-int8" : streamed ? "hkv-stream" : "hkv-nvme";
         req.spec = 16;
         req.draft = true;
         model::Started engine;
@@ -119,7 +120,7 @@ void stream_test(const char* pack) {
         need(session.kv_back(req.max_context));
         const auto reserved = session.kv_by_card().at(0).bytes;
         if (!streamed) full = reserved;
-        else check(reserved + (uint64_t) (req.max_context - 67584) * 13 * 1024 * 9 / 10 < full, "full context reserved");
+        else if (!compressed) check(reserved + (uint64_t) (req.max_context - 67584) * 13 * 1024 * 9 / 10 < full, "full context reserved");
         prefill(session, 0, boundary);
         prefill(session, boundary, 7);   // a short window immediately beyond the physical mapping
         prefill(session, boundary + 7, n - boundary - 7);
@@ -138,7 +139,8 @@ void stream_test(const char* pack) {
             need(session.copy_logits(0, logits.data()));
             continue;
         }
-        compare();
+        if (compressed) reference = std::move(image);
+        else compare();
         const auto active = session.kv_by_card().at(0).bytes;
         check(active < reserved, "sweep failed to release unused cells");
         core::RunningState rs;
@@ -149,7 +151,7 @@ void stream_test(const char* pack) {
         step(session, n, 954);
         std::vector<float> check_logits(vocab);
         need(session.copy_logits(0, check_logits.data()));
-        check(logits == check_logits, "single-turn logits differ after a multi-sweep prefill");
+        if (!compressed) check(logits == check_logits, "single-turn logits differ after a multi-sweep prefill");
         const auto branch = [&](int len, int shift) {
             core::RunningState restore;
             need(session.running_state(n, false, restore));
@@ -165,10 +167,18 @@ void stream_test(const char* pack) {
         const auto a = branch(42, 0), b = branch(7, 37);
         check(a != b && a == branch(42, 0), "the previous question leaked into a checkpoint");
         check(b == branch(7, 37), "short prompt graph reused the wrong view");
-        branch(9250, 163);
-        check(a == branch(42, 0), "rolling a long continuation changed the shared prefix");
         need(session.save_cells(image, n));
         compare();
+        branch(9250, 163);
+        const auto rolled = branch(42, 0);
+        if (compressed) {
+            // Formerly live FP16 pages may now have crossed the INT8 boundary.
+            check(rolled == branch(42, 0), "repeated rewind changed the same quantized prefix");
+        } else {
+            check(a == rolled, "rolling a long continuation changed the shared prefix");
+        }
+        need(session.save_cells(image, n));
+        if (!compressed) compare();
         session.kv_trim(0);
         need(session.prepare());
         need(session.restore_cells(reference, n));
@@ -185,7 +195,8 @@ void stream_test(const char* pack) {
         gap.pos = n;
         gap.n_tokens = 1;
         check(!session.decode_window(gap).ok(), "accepted a discontinuous prefix");
-        std::printf("ok identical cells and first logits, branches, long rewind, export/import, slot reuse, bytes=%llu/%llu/%llu\n",
+        std::printf("ok %s, branches, long rewind, export/import, slot reuse, bytes=%llu/%llu/%llu\n",
+                    compressed ? "INT8 snapshot reconstruction" : "identical cells and first logits",
                     (unsigned long long) full, (unsigned long long) reserved, (unsigned long long) active);
     }
 }
@@ -195,7 +206,8 @@ void stream_test(const char* pack) {
 int main(int argc, char** argv) try {
     int devices = 0;
     const bool batch = argc > 1 && std::strcmp(argv[1], "--batch") == 0;
-    const bool streamed = argc > 1 && std::strcmp(argv[1], "--stream") == 0;
+    const bool compressed = argc > 1 && std::strcmp(argv[1], "--stream-int8") == 0;
+    const bool streamed = compressed || (argc > 1 && std::strcmp(argv[1], "--stream") == 0);
     const char* pack = argc > 1 && !batch && !streamed ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
     if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     if (batch) {
@@ -206,7 +218,7 @@ int main(int argc, char** argv) try {
     if (fd < 0) return 77;
     platform::close_fd(fd);
     if (streamed) {
-        stream_test(pack);
+        stream_test(pack, compressed);
         return 0;
     }
     auto adapter = models::museglimmer::make_adapter();

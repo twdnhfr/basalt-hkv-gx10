@@ -17,6 +17,7 @@ public:
     void transfer(SegKv c, uint64_t off, int64_t cells, bool write);
     void prefetch(uint64_t off, int64_t cells);
     void page_in(SegKv c, uint64_t off, const std::vector<int>& ids, int slot = 0);
+    void finish_pages();
     uint64_t remap(SegKv c, uint64_t off, int pages, const std::vector<int>& current,
                    const std::vector<int>& ids, int slot);
 
@@ -37,6 +38,8 @@ private:
     Slab primary_, ahead_;
     uint8_t* packed_ = nullptr;
     std::unique_ptr<Worker> worker_;
+    SegKv target_{};
+    int queued_pages_ = 0;
     void submit(std::vector<Span> reads);
     void finish();
     void load(SegKv c, const uint8_t* src, int pages);

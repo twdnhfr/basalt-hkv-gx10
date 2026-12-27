@@ -330,6 +330,7 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
             read += disk_bytes(retained);
         }
     }
+    io.finish_pages();
     if (!ram) move_tail(first, cold, pos, false, st);
     observed = 0;
     observed_at = pos;
@@ -391,6 +392,7 @@ void Archive::refresh(const std::vector<SegKv>& layers, int64_t pos, void* strea
         }
         ++i;
     }
+    io.finish_pages();
     observed_at = pos;
     refresh_at = pos + kInterval;
 }
@@ -507,6 +509,7 @@ SegKv Archive::snapshot_layer(const SegKv& c, size_t index, int64_t pos, void* s
     ArchiveIo io(*this, stream);
     const int64_t wanted = std::min(cold, (pos + kHkvPage - 1) / kHkvPage * kHkvPage);
     io.transfer(dense, index * layer_bytes, wanted, false);
+    read += disk_bytes(wanted);
     if (pos > cold) {
         ck(cudaMemcpy2DAsync(static_cast<uint8_t*>(scratch) + cold * kCell, kCell,
                              static_cast<uint8_t*>(c.k) + retained * c.cs, c.cs, kCell, pos - cold,

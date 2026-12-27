@@ -129,6 +129,9 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
         basalt::log::info("basalt museglimmer", "%s: %llu baseline bytes, %llu global bytes including staging, %llu prefetched bytes",
                           kv_name(m_.kv_type()), (unsigned long long) baseline, (unsigned long long) (fixed + bytes),
                           (unsigned long long) (archive_.prefetched - before_prefetch));
+        basalt::log::info("basalt museglimmer", "%s: %lld sealed and %lld live positions across %llu global layers, %llu file bytes per page",
+                          kv_name(m_.kv_type()), (long long) archive_.cold, (long long) (limit - archive_.cold),
+                          (unsigned long long) globals, (unsigned long long) archive_.page_bytes());
         basalt::log::info("basalt museglimmer", "%s: %lld positions, %d sweeps, %llu staged bytes, "
                           "%llu initial pool bytes, %llu resident pool bytes, %llu archive bytes read, %llu written",
                           kv_name(m_.kv_type()), (long long) limit, sweeps, (unsigned long long) bytes, (unsigned long long) initial,
