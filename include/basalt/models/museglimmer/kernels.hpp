@@ -98,6 +98,15 @@ struct SegKv {
 
 constexpr int kHkvPage = 64;
 constexpr int kHkvCellBytes = 2 * 2 * kHeadDim * sizeof(uint16_t);  // two heads, FP16 K and V
+// On disk, eight groups of 64 signed codes and one eight-byte slot per
+// group for its FP16 peak. Each page is an integral number of sectors.
+constexpr int kHkvPackedCell = (kHkvCellBytes / 2 / kKvGroup) * (kKvGroup + 8);
+constexpr int kHkvBatchPages = 128;
+constexpr int kHkvCodecBytes = kHkvBatchPages * kHkvPage * kHkvPackedCell;
+/// Seal interleaved [K,V] cells, replacing them by the exact FP16 reconstruction
+/// seen on a later read. The live suffix is never passed here.
+void hkv_seal_i8(SegKv cells, void* packed, int count, void* stream);
+void hkv_load_i8(SegKv cells, const void* packed, int count, void* stream);
 constexpr int kHkvKeep = 512;
 constexpr int kHkvRecent = 4096;
 constexpr int kHkvSink = 256;
