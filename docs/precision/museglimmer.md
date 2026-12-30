@@ -32,9 +32,20 @@ attention. The native stream test compares every saved global cell and the first
 
 `hkv-stream-int8` reduces file traffic by quantizing only sealed global pages. Each group of 64
 FP16 values shares its absolute peak. The encoder rounds to the nearest signed code between -127
-and 127. The working set and page summaries use the same FP16 reconstruction that later reads
-produce. The active GPU cache, recent suffix and sliding windows still use FP16. This differs from
-`--kv int8`, which also quantizes live cells and window rings.
+and 127. `hkv-stream-wht4` further shrinks sealed pages to 20 KiB (4-bit) by subtracting each page's
+mean key/value (`mu_k`, `mu_v`), applying an orthonormal size-64 Walsh-Hadamard transform per 64-channel
+block, and quantizing to signed 4-bit codes (`[-7, 7]`) with per-16-channel FP16 scales; decoding reverses
+the transform and adds `mu_k`/`mu_v` back at full LPDDR5X bandwidth (~273 GB/s on GB10). In both compressed
+modes, the working set and page summaries use the same FP16 reconstruction that later reads produce, while
+the active GPU cache, recent suffix and sliding windows stay FP16. This differs from
+`--kv int8` / `--kv nvfp4`, which also quantize live cells.
+
+On the GX10 with Muse Glimmer 1.5 30B NVFP4 at 131K real code/docs tokens (32 teacher-forced steps,
+`--spec 0`, measured against `--kv fp16`): `hkv` scored mean KLD `0.0221` (top-5 `32/32`), `hkv-res` and
+`hkv-stream-res` scored `0.0236` (bit-identical to each other, top-5 `32/32`), `hkv-stream-int8` scored
+`0.0363` (top-5 `31/32`), and `hkv-stream-wht4` scored `0.0539` (top-5 `30/32`, lower max KLD `0.257` vs
+`0.316` for INT8). On 131K exact retrieval (`recall.py`, `holdout.py`, ledger, `--spec 16`), `hkv-res`,
+`hkv-stream-int8`, and `hkv-stream-wht4` all passed 24/24.
 
 Loss can start during the first long prompt. Earlier pages may be reconstructed before later rows
 read them. Memory availability can change the tile boundaries and thus which rows see a quantized
