@@ -74,7 +74,8 @@ public:
     // --kv: the attention caches
     model::KvFormats kv_formats() const override {
         return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"hkv", true}, {"hkv-nvme", true},
-                {"hkv-stream", true}, {"hkv-stream-int8", true}};
+                {"hkv-stream", true}, {"hkv-stream-int8", true}, {"hkv-res", true},
+                {"hkv-stream-res", true}, {"hkv-stream-wht4", true}};
     }
     bool kv_resident_host() const override { return true; }
     bool kv_resident_auto() const override { return true; }
@@ -95,20 +96,25 @@ public:
                                (long long) o.kv_resident);
             return 2;
         }
+        const bool wht4 = o.kv == "hkv-stream-wht4";
         const bool compressed = o.kv == "hkv-stream-int8";
-        const bool streaming = compressed || o.kv == "hkv-stream";
-        if (o.kv == "hkv" || o.kv == "hkv-nvme" || streaming) {
+        const bool res = o.kv == "hkv-res" || o.kv == "hkv-stream-res" || wht4;
+        const bool streaming = compressed || wht4 || o.kv == "hkv-stream" || o.kv == "hkv-stream-res";
+        const bool ram_hkv = o.kv == "hkv" || o.kv == "hkv-res";
+        if (ram_hkv || o.kv == "hkv-nvme" || streaming) {
             if (o.kv_host_vmm || o.kv_host_vmm_auto) {
                 basalt::log::error("basalt museglimmer", "%s cannot be combined with --kv-resident host or auto", o.kv.c_str());
                 return 2;
             }
-            if (o.kv != "hkv" && (o.batch > 1 || o.kv_floor != 0)) {
+            if (!ram_hkv && (o.batch > 1 || o.kv_floor != 0)) {
                 basalt::log::error("basalt museglimmer", "%s requires --max-running 1 and --kv-pool on", o.kv.c_str());
                 return 2;
             }
             o.lossy.push_back({"--kv", "--kv " + o.kv + " selects a subset of old global keys during long decode" +
+                                         (res ? " with HKV v0.9.0 zero-drop value moment residuals" : "") +
                                          (streaming ? " and cached follow-up prompts" : "") +
-                                         (compressed ? " and quantizes old keys and values to INT8 during ingest" : "")});
+                                         (wht4 ? " and quantizes old keys and values to mean-centered WHT-4 during ingest"
+                                               : compressed ? " and quantizes old keys and values to INT8 during ingest" : "")});
         }
         const int block = draft_block(o.model);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {

@@ -18,8 +18,12 @@ struct Archive {
     bool ram = false;
     bool streaming = false;
     bool compressed = false;  // INT8 in the anonymous file, FP16 in the working set
+    bool residual = false;    // HKV v0.9.0 Moment-Box index + Zero-Drop Value Moment Residuals
+    bool wht4 = false;        // HKV v0.9.0 Mean-Centered WHT-4 in the anonymous file (20 KiB/page)
+    bool mean_ready = false;  // frozen per-layer streaming mean initialized for WHT-4
     bool reusable = false;  // a decode or checkpoint marked the end of the original read
     bool pending = false;
+    int max_pages = 0;        // context / kHkvPage for moment-box layout
     int64_t anchored_at = 0;
     int64_t question_at = 0;
     int fd = -1;
@@ -31,8 +35,16 @@ struct Archive {
     std::vector<std::vector<int>> active;
     float* scores = nullptr;
     uint64_t written = 0, read = 0, prefetched = 0;
-    uint64_t page_bytes() const { return (compressed ? kHkvPackedCell : kHkvCellBytes) * kHkvPage; }
+    bool uses_codec() const { return compressed || wht4; }
+    uint64_t codec_bytes() const { return wht4 ? kHkvWht4CodecBytes : compressed ? kHkvCodecBytes : 0; }
+    uint64_t page_bytes() const {
+        return (uint64_t) (wht4 ? kHkvWht4Cell : compressed ? kHkvPackedCell : kHkvCellBytes) * kHkvPage;
+    }
     uint64_t disk_bytes(int64_t cells) const { return (uint64_t) (cells / kHkvPage) * page_bytes(); }
+    float* layer_mean(const SegKv& c) const {
+        if (!wht4 || !c.boxes || max_pages <= 0) return nullptr;
+        return reinterpret_cast<float*>(static_cast<uint8_t*>(c.boxes) + hkv_moment_layout(max_pages, true).off_mean);
+    }
     Archive() = default;
     Archive(const Archive&) = delete;
     Archive& operator=(const Archive&) = delete;

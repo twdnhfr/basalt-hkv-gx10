@@ -259,6 +259,16 @@ void Session::clear_archive() {
         for (const auto& c : caches_)
             if (c.view && cudaMemsetAsync(c.view, 0, sizeof(int32_t), stream_) != cudaSuccess) stale_ = true;
     }
+    if (archive_.residual && archive_.max_pages > 0) {
+        for (const auto& c : caches_)
+            if (c.boxes) {
+                try {
+                    hkv_moment_set_pruned(c.boxes, archive_.max_pages, archive_.wht4, nullptr, 0, stream_);
+                } catch (...) {
+                    stale_ = true;
+                }
+            }
+    }
     archive_.reset();
 }
 
@@ -299,7 +309,8 @@ model::Result Session::archive_pack(int64_t pos) {
         archive_.pack(caches_, pos, stream_, hist_);
         const int64_t active = pos - archive_.shift();
         if (archive_.ram) {
-            basalt::log::info("basalt museglimmer", "hkv: %lld positions in RAM, %lld active", (long long) pos, (long long) active);
+            basalt::log::info("basalt museglimmer", "%s: %lld positions in RAM, %lld active",
+                              kv_name(m_.kv_type()), (long long) pos, (long long) active);
             return {};
         }
         pooled_[0].trim(active, m_.kv_pool(0));
@@ -307,7 +318,7 @@ model::Result Session::archive_pack(int64_t pos) {
                           "%llu bytes released", kv_name(m_.kv_type()), (long long) pos, (long long) active, (unsigned long long) archive_.written,
                           (unsigned long long) archive_.read, (unsigned long long) (before - pooled_[0].backing()));
     } catch (const std::exception& e) {
-        stale_ = archive_.cold != 0 || archive_.compressed;
+        stale_ = archive_.cold != 0 || archive_.uses_codec();
         clear_archive();
         return {model::Status::Error, std::string("museglimmer: archive pack: ") + e.what()};
     }

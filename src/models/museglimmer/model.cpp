@@ -38,6 +38,9 @@ KvType kv_type_of(const std::string& kv) {
     if (kv == "hkv-nvme") return KvType::HkvDisk;
     if (kv == "hkv-stream") return KvType::HkvStream;
     if (kv == "hkv-stream-int8") return KvType::HkvStreamI8;
+    if (kv == "hkv-res") return KvType::HkvRes;
+    if (kv == "hkv-stream-res") return KvType::HkvStreamRes;
+    if (kv == "hkv-stream-wht4") return KvType::HkvStreamWht4;
     return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
@@ -304,7 +307,8 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     const int64_t taps = drafter && g.draft.layers ? std::min<int64_t>(srows, draft_ring_cells(g.draft) + kChunk - 1) : 0;
     const uint64_t sweep = streamed_kv(kv) && context > kHkvArchiveMin
         ? sweep_bytes(context, srows, g.n_embd, taps) : 0;
-    const uint64_t codec = kv == KvType::HkvStreamI8 && context >= kHkvArchiveMin ? kHkvCodecBytes : 0;
+    const uint64_t codec = kv == KvType::HkvStreamI8 && context >= kHkvArchiveMin ? kHkvCodecBytes
+                         : kv == KvType::HkvStreamWht4 && context >= kHkvArchiveMin ? kHkvWht4CodecBytes : 0;
     return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + uncounted + sweep + codec;
 }
 

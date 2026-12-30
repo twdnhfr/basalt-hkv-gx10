@@ -49,12 +49,45 @@ inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((posi
 /// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
 /// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
 // The HKV readers use FP16 attention and index only global layers.
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3, Hkv = 4, HkvDisk = 5, HkvStream = 6, HkvStreamI8 = 7 };
-constexpr bool streamed_kv(KvType t) { return t == KvType::HkvStream || t == KvType::HkvStreamI8; }
+enum class KvType : int {
+    F16 = 0, F8 = 1, I8 = 2, N4 = 3,
+    Hkv = 4, HkvDisk = 5, HkvStream = 6, HkvStreamI8 = 7,
+    HkvRes = 8, HkvStreamRes = 9, HkvStreamWht4 = 10
+};
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool residual_kv(KvType t) {
+    return t == KvType::HkvRes || t == KvType::HkvStreamRes || t == KvType::HkvStreamWht4;
+}
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool wht4_kv(KvType t) { return t == KvType::HkvStreamWht4; }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool streamed_kv(KvType t) {
+    return t == KvType::HkvStream || t == KvType::HkvStreamI8 ||
+           t == KvType::HkvStreamRes || t == KvType::HkvStreamWht4;
+}
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
 constexpr bool disk_kv(KvType t) { return t == KvType::HkvDisk || streamed_kv(t); }
-constexpr bool indexed_kv(KvType t) { return t == KvType::Hkv || disk_kv(t); }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool indexed_kv(KvType t) { return t == KvType::Hkv || t == KvType::HkvRes || disk_kv(t); }
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr bool ram_indexed_kv(KvType t) { return t == KvType::Hkv || t == KvType::HkvRes; }
 /// --kv's word for the format.
 constexpr const char* kv_name(KvType t) {
+    if (t == KvType::HkvStreamWht4) return "hkv-stream-wht4";
+    if (t == KvType::HkvStreamRes) return "hkv-stream-res";
+    if (t == KvType::HkvRes) return "hkv-res";
     if (t == KvType::HkvStreamI8) return "hkv-stream-int8";
     if (t == KvType::HkvStream) return "hkv-stream";
     if (t == KvType::HkvDisk) return "hkv-nvme";
@@ -68,7 +101,7 @@ constexpr KvType layer_kv(KvType t, bool window) { return indexed_kv(t) || (t ==
 __host__ __device__
 #endif
 constexpr int kv_elem_bytes(KvType t) {
-    return t == KvType::F16 || t == KvType::Hkv || t == KvType::HkvDisk || t == KvType::HkvStream || t == KvType::HkvStreamI8 ? 2 : 1;
+    return t == KvType::F16 || indexed_kv(t) ? 2 : 1;
 }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
 constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
@@ -105,10 +138,53 @@ constexpr int kHkvCellBytes = 2 * 2 * kHeadDim * sizeof(uint16_t);  // two heads
 constexpr int kHkvPackedCell = (kHkvCellBytes / 2 / kKvGroup) * (kKvGroup + 8);
 constexpr int kHkvBatchPages = 128;
 constexpr int kHkvCodecBytes = kHkvBatchPages * kHkvPage * kHkvPackedCell;
+// HKV v0.9.0 Mean-Centered WHT-4 archive: 4 vectors * 64 B packed 4-bit codes + 4 * 2 B FP16 sigma scales + 56 B pad = 320 B/cell (20 KiB/page).
+constexpr int kHkvWht4Cell = 320;
+constexpr int kHkvWht4CodecBytes = kHkvBatchPages * kHkvPage * kHkvWht4Cell;
+constexpr int kHkvMeanFloats = 2 * 2 * kHeadDim;   // [K,V][kv_head][hd]
+constexpr int kHkvMeanTokens = 4096;               // frozen streaming mean window from first cold prefix
+constexpr uint64_t kHkvWht4Seed = 0x484B565748543031ULL;
+
+/// HKV v0.9.0 Moment-Box index (stored in SegKv::boxes for residual_kv formats).
+/// Split into two 16B-aligned planes so decode residual scans touch only Plane 1 (HkvCentroid, 272 B/head-page).
+struct alignas(16) HkvMomentHeader {
+    int32_t max_pages;
+    int32_t n_pruned;
+    uint32_t off_centroids;   ///< byte offset to HkvCentroid[max_pages * 2]
+    uint32_t off_bounds;      ///< byte offset to HkvBounds[max_pages * 2]
+    uint32_t off_pruned;      ///< byte offset to int32_t pruned[max_pages]
+    uint32_t off_mean;        ///< byte offset to float mean[kHkvMeanFloats], 0 if unused
+    uint32_t pad[2];
+};
+static_assert(sizeof(HkvMomentHeader) == 32);
+
+struct alignas(16) HkvCentroid {
+    int8_t k_mu[kHeadDim];
+    int8_t v_bar[kHeadDim];
+    uint16_t k_scale;         ///< FP16 outward-ceiling key scale >= max|k|/127
+    uint16_t v_scale;         ///< FP16 outward-ceiling value mean scale >= max|v_mean|/127
+    uint16_t r_k;             ///< FP16 upper Euclidean key radius max_j ||k_j - k_scale * k_mu||_2
+    uint16_t rho_v;           ///< FP16 upper Euclidean value radius max_j ||v_j - v_scale * v_bar||_2
+    uint16_t n_tok;           ///< token count in page (kHkvPage)
+    uint16_t pad[3];
+};
+static_assert(sizeof(HkvCentroid) == 272);
+
+struct alignas(16) HkvBounds {
+    int8_t k_min[kHeadDim];
+    int8_t k_max[kHeadDim];
+};
+static_assert(sizeof(HkvBounds) == 256);
+
 /// Seal interleaved [K,V] cells, replacing them by the exact FP16 reconstruction
 /// seen on a later read. The live suffix is never passed here.
 void hkv_seal_i8(SegKv cells, void* packed, int count, void* stream);
 void hkv_load_i8(SegKv cells, const void* packed, int count, void* stream);
+/// Compute per-layer [K,V][kv_head][hd] mean over `count` cells starting at cells.k/v into `mean_out`.
+void hkv_mean_init(SegKv cells, int count, float* mean_out, void* stream);
+/// Mean-centered Walsh-Hadamard 4-bit seal/load (320 B/cell = 20 KiB/page).
+void hkv_seal_wht4(SegKv cells, void* packed, const float* mean, int count, void* stream);
+void hkv_load_wht4(SegKv cells, const void* packed, const float* mean, int count, void* stream);
 constexpr int kHkvKeep = 512;
 constexpr int kHkvRecent = 4096;
 constexpr int kHkvSink = 256;
@@ -116,11 +192,43 @@ constexpr int kHkvProbeRows = 64;
 constexpr int kHkvArchiveMin = 65536;
 constexpr int kHkvProbeSamples = 16;
 constexpr size_t kHkvProbeFloats = (size_t) kHkvProbeRows * kMaxHeads * kHeadDim;
+constexpr size_t hkv_align16(size_t n) { return (n + 15) & ~(size_t) 15; }
+inline HkvMomentHeader hkv_moment_layout(int max_pages, bool with_mean) {
+    HkvMomentHeader h{};
+    h.max_pages = max_pages;
+    h.n_pruned = 0;
+    h.off_centroids = (uint32_t) sizeof(HkvMomentHeader);
+    h.off_bounds = h.off_centroids + (uint32_t) hkv_align16((size_t) max_pages * 2 * sizeof(HkvCentroid));
+    h.off_pruned = h.off_bounds + (uint32_t) hkv_align16((size_t) max_pages * 2 * sizeof(HkvBounds));
+    const uint32_t after_pruned = h.off_pruned + (uint32_t) hkv_align16((size_t) max_pages * sizeof(int32_t));
+    h.off_mean = with_mean ? after_pruned : 0;
+    return h;
+}
+inline size_t hkv_moment_bytes(int64_t context, bool with_mean) {
+    if (context < kHkvArchiveMin) return 0;
+    const int max_pages = (int) (context / kHkvPage);
+    const HkvMomentHeader h = hkv_moment_layout(max_pages, with_mean);
+    const size_t base = h.off_pruned + hkv_align16((size_t) max_pages * sizeof(int32_t));
+    return with_mean ? base + hkv_align16((size_t) kHkvMeanFloats * sizeof(float)) : base;
+}
 constexpr size_t hkv_box_bytes(int64_t context, int n_kv, int hd) {
     return context >= kHkvArchiveMin ? (size_t) (context / kHkvPage) * n_kv * 2 * hd * sizeof(uint16_t) : 0;
 }
+inline size_t hkv_index_bytes(KvType kv, int64_t context, int n_kv, int hd) {
+    return residual_kv(kv) ? hkv_moment_bytes(context, wht4_kv(kv)) : hkv_box_bytes(context, n_kv, hd);
+}
+constexpr size_t hkv_residual_floats(int rows, int n_head, int hd) {
+    return (size_t) rows * n_head * (hd + 1);
+}
 /// Build the index only over completed pages of a committed prefix, on the reader's stream.
 void hkv_index(SegKv kv, int first_page, int pages, void* stream);
+/// Initialize header/pruned list in a moment-box device buffer.
+void hkv_moment_init(void* mboxes, int max_pages, bool with_mean, void* stream);
+void hkv_moment_set_pruned(void* mboxes, int max_pages, bool with_mean, const int32_t* pruned_ids, int n_pruned, void* stream);
+/// Build HkvCentroid + HkvBounds for pages [first_page, first_page + pages) from cells starting at `cell_base`.
+void hkv_moment_index(SegKv kv, int first_page, int pages, int64_t cell_base, void* stream);
+/// Theorem 1 Box-cap-Ball upper bound (and optional true centroid channel when dual=true).
+void hkv_moment_probe(SegKv kv, int pages, int probe_rows, bool dual, float* scores, void* stream);
 /// One maximum per [sample][page][query head], from raw keys or their boxes.
 void hkv_probe(SegKv kv, int pages, int probe_rows, bool boxes, float* scores, void* stream);
 /// Per-page upper bound and midpoint score for the same causal observations. Two planes,
@@ -200,7 +308,11 @@ struct Attn {
     int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
     int stq_T = 0;                       ///< total rows T of the enclosing decode window
     bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
+    const float* res_v = nullptr;        ///< optional HKV v0.9.0 residual values [rows][n_head][hd]
+    const float* res_log_z = nullptr;    ///< optional HKV v0.9.0 residual log-weights [rows][n_head] (-INF = none)
 };
+/// Compute Zero-Drop Value Moment Residuals over pruned cold pages into (res_v, res_log_z) using a.scratch.
+void hkv_moment_residual(const Attn& a, int rows, float* res_v, float* res_log_z, void* stream);
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
 /// before it is read).

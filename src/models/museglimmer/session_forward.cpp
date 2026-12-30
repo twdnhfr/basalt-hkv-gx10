@@ -157,6 +157,8 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
             }
             g.kv.at.row0[g.kv.at.n] = n;
         }
+        if (g.res_v && g.res_log_z)
+            hkv_moment_residual(g, n, const_cast<float*>(g.res_v), const_cast<float*>(g.res_log_z), st);
         attn_decode(g, n, st);
     }
 }
@@ -383,6 +385,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
+        if (s.window == 0 && !dense && !paired && x.res_scr != nullptr && p.kv.c[0].boxes != nullptr) {
+            a.res_v = x.res_scr;
+            a.res_log_z = x.res_scr + (size_t) kRows * qd;
+        }
         // The fused STQ epilogue leaves only the product's transformed input, not the rows in x.act an adapter reads.
         const bool o_fused = w.stq_o.blob && !touched(l, At::O);
         if (o_fused) {

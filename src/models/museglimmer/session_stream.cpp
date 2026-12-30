@@ -78,9 +78,9 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
         pooled_[0].trim(keep, m_.kv_pool(0));
         const uint64_t resident = pooled_[0].backing();
         const uint64_t globals = std::count(g_.swa.begin(), g_.swa.end(), false);
-        const uint64_t fixed = globals * (keep * kHkvCellBytes + hkv_box_bytes(m_.context(), g_.n_kv, g_.hd)
+        const uint64_t fixed = globals * (keep * kHkvCellBytes + hkv_index_bytes(m_.kv_type(), m_.context(), g_.n_kv, g_.hd)
             + kHkvProbeFloats * sizeof(float)) + (m_.context() / kHkvPage) * kMaxHeads * kHkvProbeSamples * sizeof(float)
-            + (archive_.compressed ? kHkvCodecBytes : 0);
+            + archive_.codec_bytes();
         const uint64_t whole = sweep_bytes(limit, end - start, stride, limit - tap_from);
         const uint64_t available = m_.pool_room();
         Scratch scratch(sweep_budget(baseline, whole, fixed, available), baseline);

@@ -14,7 +14,7 @@ namespace basalt::models::museglimmer {
 namespace {
 constexpr int cell = kHkvCellBytes;
 constexpr int page = kHkvPage * cell;
-static_assert(page % 4096 == 0 && kHkvPackedCell * kHkvPage % 4096 == 0);
+static_assert(page % 4096 == 0 && kHkvPackedCell * kHkvPage % 4096 == 0 && kHkvWht4Cell * kHkvPage % 4096 == 0);
 
 void check(cudaError_t result) {
     if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
@@ -67,7 +67,7 @@ uint8_t* ArchiveIo::Slab::data(size_t n) {
 
 ArchiveIo::ArchiveIo(Archive& a, void* stream, int max_pages)
     : a_(a), stream_(stream), capacity_(max_pages) {
-    if (a.compressed) check(cudaMalloc(&packed_, kHkvCodecBytes));
+    if (a.uses_codec()) check(cudaMalloc(&packed_, a.codec_bytes()));
 }
 ArchiveIo::~ArchiveIo() {
     worker_.reset();
@@ -104,7 +104,8 @@ void ArchiveIo::load(SegKv c, const uint8_t* src, int pages) {
     need(pages > 0 && pages <= kHkvBatchPages);
     if (packed_) {
         check(cudaMemcpyAsync(packed_, src, pages * a_.page_bytes(), cudaMemcpyHostToDevice, st));
-        hkv_load_i8(c, packed_, rows, st);
+        if (a_.wht4) hkv_load_wht4(c, packed_, a_.layer_mean(c), rows, st);
+        else hkv_load_i8(c, packed_, rows, st);
     } else {
         check(cudaMemcpy2DAsync(c.k, c.cs, src, cell, cell, rows, cudaMemcpyHostToDevice, st));
     }
@@ -122,7 +123,8 @@ void ArchiveIo::transfer(SegKv c, uint64_t off, int64_t cells, bool write) {
         if (write) {
             auto* host = primary_.data(bytes);
             if (packed_) {
-                hkv_seal_i8(part, packed_, rows, st);
+                if (a_.wht4) hkv_seal_wht4(part, packed_, a_.layer_mean(part), rows, st);
+                else hkv_seal_i8(part, packed_, rows, st);
                 check(cudaMemcpyAsync(host, packed_, bytes, cudaMemcpyDeviceToHost, st));
             } else {
                 check(cudaMemcpy2DAsync(host, cell, part.k, part.cs, cell, rows, cudaMemcpyDeviceToHost, st));

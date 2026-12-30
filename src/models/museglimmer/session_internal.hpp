@@ -83,6 +83,7 @@ struct Shared {
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
+    float* res_scr = nullptr;                                            // HKV v0.9.0 residual scratch [kRows][n_head][hd + 1]
     int32_t* compact_io = nullptr;   // global-only positions and tree table for a packed archive
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]

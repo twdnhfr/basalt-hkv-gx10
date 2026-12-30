@@ -248,6 +248,29 @@ void set_view(const SegKv& c, int64_t shift, const std::vector<int>& ids, cudaSt
     ck(cudaStreamSynchronize(st));
 }
 
+// Update the packed pruned cold-page list in a layer's moment-box buffer so captured
+// decode graphs fold all unmapped cold pages via Zero-Drop Value Moment Residuals.
+void sync_pruned(const Archive& a, const SegKv& c, int cold_pages, const std::vector<int>* act, int skip_slots,
+                 cudaStream_t st) {
+    if (!a.residual || !c.boxes || a.max_pages <= 0) return;
+    if (cold_pages <= 0 || !act || act->empty()) {
+        hkv_moment_set_pruned(c.boxes, a.max_pages, a.wht4, nullptr, 0, st);
+        ck(cudaStreamSynchronize(st));
+        return;
+    }
+    std::vector<uint8_t> kept((size_t) cold_pages, 0);
+    for (int i = skip_slots; i < (int) act->size(); ++i) {
+        const int p = (*act)[(size_t) i];
+        if (p >= 0 && p < cold_pages) kept[(size_t) p] = 1;
+    }
+    std::vector<int32_t> pruned;
+    pruned.reserve((size_t) cold_pages);
+    for (int p = 0; p < cold_pages; ++p)
+        if (!kept[(size_t) p]) pruned.push_back((int32_t) p);
+    hkv_moment_set_pruned(c.boxes, a.max_pages, a.wht4, pruned.data(), (int) pruned.size(), st);
+    ck(cudaStreamSynchronize(st));
+}
+
 // Adjacent K and V in each layer, all global layers interleaved by position.
 // Copies never overlap, including when a long continuation outgrows the skipped prefix.
 void move_tail(const SegKv& first, int64_t cold, int64_t pos, bool expand, cudaStream_t stream) {
@@ -276,6 +299,7 @@ void Archive::reset() {
     active.clear();
     observed = 0;
     written = read = prefetched = 0;
+    mean_ready = false;
     reusable = false;
     pending = false;
     question_at = anchored_at = 0;
@@ -298,6 +322,7 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         if (c.probes) globals.push_back(&c);
     require(!globals.empty(), "hkv-nvme: missing global layers");
     const auto& first = *globals.front();
+    if (residual && max_pages <= 0) max_pages = (int) (first.cap / kHkvPage);
     layer_bytes = (uint64_t) (first.cap / kHkvPage) * page_bytes();
     if (!ram) {
         fd = platform::open_scratch_unbuffered();
@@ -308,11 +333,14 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         require(c.cs == (int64_t) globals.size() * kCell && c.vcs == c.cs &&
                     c.v == static_cast<uint8_t*>(c.k) + kCell / 2 &&
                     c.k == static_cast<uint8_t*>(first.k) + i * kCell, "hkv-nvme: unsupported cache layout");
+        if (wht4 && !mean_ready)
+            hkv_mean_init(c, (int) std::min<int64_t>(prefix, kHkvMeanTokens), layer_mean(c), stream);
         if (!ram) {
             io.transfer(c, i * layer_bytes, prefix, true);
             written += disk_bytes(prefix);
         }
-        hkv_index(c, 0, pages, stream);
+        if (residual) hkv_moment_index(c, 0, pages, 0, stream);
+        else hkv_index(c, 0, pages, stream);
         if (!seal_only) {
             hkv_probe(c, pages, observed, false, scores, stream);
             ck(cudaMemcpyAsync(host.data(), scores, host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
@@ -320,6 +348,7 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
         ck(cudaStreamSynchronize(st));
         if (!seal_only) active.push_back(rank_pages(host, pages, samples, rare));
     }
+    if (wht4) mean_ready = true;
     if (!ram) require(platform::sync_fd(fd), "hkv-nvme: archive sync failed");
     cold = prefix;
     for (size_t i = 0; i < active.size(); ++i) {
@@ -329,7 +358,10 @@ void Archive::pack(const std::vector<SegKv>& layers, int64_t pos, void* stream, 
             io.page_in(*globals[i], i * layer_bytes, active[i]);
             read += disk_bytes(retained);
         }
+        sync_pruned(*this, *globals[i], pages, &active[i], 0, st);
     }
+    if (seal_only && residual)
+        for (const auto* g : globals) sync_pruned(*this, *g, 0, nullptr, 0, st);
     io.finish_pages();
     if (!ram) move_tail(first, cold, pos, false, st);
     observed = 0;
@@ -347,16 +379,24 @@ void Archive::roll(const std::vector<SegKv>& layers, int64_t pos, void* stream) 
     ArchiveIo io(*this, stream);
     size_t i = 0;
     const SegKv* first = nullptr;
+    const int new_cold_pages = (int) ((cold + append) / kHkvPage);
     for (const auto& c : layers) {
         if (!c.probes) continue;
         if (!first) first = &c;
+        const int64_t base_cell = ram ? cold : retained;
         SegKv src = c;
-        src.k = static_cast<uint8_t*>(c.k) + (ram ? cold : retained) * c.cs;
-        src.boxes = static_cast<uint8_t*>(c.boxes) + (cold / kHkvPage) * 2 * 2 * kHeadDim * sizeof(uint16_t);
+        src.k = static_cast<uint8_t*>(c.k) + base_cell * c.cs;
+        src.v = static_cast<uint8_t*>(c.v) + base_cell * c.vcs;
         if (!ram) io.transfer(src, i * layer_bytes + disk_bytes(cold), append, true);
-        hkv_index(src, 0, (int) (append / kHkvPage), stream);
+        if (residual) {
+            hkv_moment_index(c, (int) (cold / kHkvPage), (int) (append / kHkvPage), base_cell, stream);
+        } else {
+            src.boxes = static_cast<uint8_t*>(c.boxes) + (cold / kHkvPage) * 2 * 2 * kHeadDim * sizeof(uint16_t);
+            hkv_index(src, 0, (int) (append / kHkvPage), stream);
+        }
         ck(cudaStreamSynchronize(st));
         if (ram) set_view(c, shift() + append, active.at(i), st);
+        sync_pruned(*this, c, new_cold_pages, i < active.size() ? &active[i] : nullptr, pending ? overlay : 0, st);
         ++i;
     }
     if (!ram) {
@@ -375,7 +415,8 @@ void Archive::refresh(const std::vector<SegKv>& layers, int64_t pos, void* strea
     size_t i = 0;
     for (const auto& c : layers) {
         if (!c.probes) continue;
-        hkv_probe(c, pages, 1, true, scores, stream);
+        if (residual) hkv_moment_probe(c, pages, 1, false, scores, stream);
+        else hkv_probe(c, pages, 1, true, scores, stream);
         ck(cudaMemcpyAsync(host.data(), scores, host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
         ck(cudaStreamSynchronize(st));
         auto& current = active.at(i);
@@ -389,6 +430,7 @@ void Archive::refresh(const std::vector<SegKv>& layers, int64_t pos, void* strea
                 io.page_in(c, i * layer_bytes, ids, slot);
                 read += kSwap * page_bytes();
             }
+            sync_pruned(*this, c, pages, &current, pending ? overlay : 0, st);
         }
         ++i;
     }
@@ -409,6 +451,7 @@ void Archive::expand(const std::vector<SegKv>& layers, int64_t pos, void* stream
         if (!offset) move_tail(c, cold, pos, true, st);
         io.transfer(c, offset, wanted, false);
         read += disk_bytes(wanted);
+        sync_pruned(*this, c, 0, nullptr, 0, st);
         offset += layer_bytes;
     }
     reset();
@@ -442,7 +485,10 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
         if (!c.probes) continue;
         require(end <= c.cap && c.cs == c.vcs && c.v == static_cast<uint8_t*>(c.k) + kCell / 2,
                 "hkv-stream: unsupported cache layout");
-        if (!i) layer_bytes = (uint64_t) (c.cap / kHkvPage) * page_bytes();
+        if (!i) {
+            if (residual && max_pages <= 0) max_pages = (int) (c.cap / kHkvPage);
+            layer_bytes = (uint64_t) (c.cap / kHkvPage) * page_bytes();
+        }
         auto* full = static_cast<uint8_t*>(scratch);
         auto* local = static_cast<uint8_t*>(c.k);
         SegKv dense = c;
@@ -459,14 +505,18 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
             ck(cudaMemcpy2DAsync(full + cold * kCell, kCell, local + (cold ? retained * c.cs : 0), c.cs,
                                  kCell, start - cold, cudaMemcpyDeviceToDevice, st));
         forward(l, dense);
+        if (wht4 && !cold && !mean_ready)
+            hkv_mean_init(dense, (int) std::min<int64_t>(prefix, kHkvMeanTokens), layer_mean(c), stream);
         // Score the same values that a later page fault will supply.
         SegKv part = dense;
         part.k = full + cold * kCell;
+        part.v = static_cast<uint8_t*>(part.k) + kCell / 2;
         part.cap -= cold;
         io.transfer(part, i * layer_bytes + disk_bytes(cold), prefix - cold, true);
         written += disk_bytes(prefix - cold);
         const int first = (int) (cold / kHkvPage);
-        hkv_index(dense, first, pages - first, stream);
+        if (residual) hkv_moment_index(dense, first, pages - first, cold, stream);
+        else hkv_index(dense, first, pages - first, stream);
         if (count) {
             hkv_probe(dense, pages, samples, false, scores, stream);
             ck(cudaMemcpyAsync(host.data(), scores, host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
@@ -485,10 +535,14 @@ void Archive::sweep(const std::vector<SegKv>& layers, int64_t start, int64_t end
                 p += run;
             }
             ck(cudaStreamSynchronize(st));
+            sync_pruned(*this, c, pages, &ids, 0, st);
+        } else {
+            sync_pruned(*this, c, 0, nullptr, 0, st);
         }
         ++i;
     }
     require(i > 0, "hkv-stream: missing global layers");
+    if (wht4 && !cold) mean_ready = true;
     if (count || !start) require(platform::sync_fd(fd), "hkv-stream: archive sync failed");
     cold = prefix;
     observed = 0;
@@ -536,8 +590,10 @@ void Archive::rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream
             // interleaved layers together before filling the missing pages.
             if (!i && pos > cold) move_tail(c, retained + cells, retained + pos - prefix, true, st);
             c.k = static_cast<uint8_t*>(c.k) + retained * c.cs;
+            c.v = static_cast<uint8_t*>(c.v) + retained * c.vcs;
             io.transfer(c, i++ * layer_bytes + disk_bytes(prefix), cells, false);
             read += disk_bytes(cells);
+            sync_pruned(*this, c, 0, nullptr, 0, st);
         }
         cold = prefix;
         anchored_at = 0;
@@ -550,9 +606,11 @@ void Archive::rewind(const std::vector<SegKv>& layers, int64_t pos, void* stream
 
 void Archive::begin_turn(const std::vector<SegKv>& layers, const std::vector<int32_t>& history, void* stream) {
     require(streaming && cold && fd >= 0, "hkv-stream: missing turn archive");
+    const auto st = (cudaStream_t) stream;
+    const int pages = (int) (cold / kHkvPage);
     if (anchored_at != cold) {
-        ck(cudaStreamSynchronize((cudaStream_t) stream));
-        const auto fixed = anchors(history, (int) (cold / kHkvPage));
+        ck(cudaStreamSynchronize(st));
+        const auto fixed = anchors(history, pages);
         ArchiveIo io(*this, stream, (int) fixed.size());
         const auto old = std::move(active);
         active.clear();
@@ -560,7 +618,7 @@ void Archive::begin_turn(const std::vector<SegKv>& layers, const std::vector<int
         for (const auto& c : layers) {
             if (!c.probes) continue;
             const size_t i = active.size();
-            read += io.remap(c, i * layer_bytes, (int) (cold / kHkvPage),
+            read += io.remap(c, i * layer_bytes, pages,
                              i < old.size() ? old[i] : empty, fixed, overlay);
             active.emplace_back(kKeep, -1);
             std::copy(fixed.begin(), fixed.end(), active.back().begin() + overlay);
@@ -568,6 +626,14 @@ void Archive::begin_turn(const std::vector<SegKv>& layers, const std::vector<int
         anchored_at = cold;
     }
     pending = true;
+    if (residual) {
+        size_t i = 0;
+        for (const auto& c : layers) {
+            if (!c.probes) continue;
+            sync_pruned(*this, c, pages, i < active.size() ? &active[i] : nullptr, overlay, st);
+            ++i;
+        }
+    }
 }
 
 int Archive::first_anchor(const std::vector<int32_t>& history, const int32_t* tokens, int rows) const {
@@ -602,7 +668,8 @@ void Archive::finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* s
     for (const auto& c : layers) {
         if (!c.probes) continue;
         if (rows) {
-            hkv_dual_probe(c, pages, rows, scores, stream);
+            if (residual) hkv_moment_probe(c, pages, rows, true, scores, stream);
+            else hkv_dual_probe(c, pages, rows, scores, stream);
             ck(cudaMemcpyAsync(host.data(), scores, host.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
             ck(cudaStreamSynchronize(st));
         }
@@ -612,6 +679,7 @@ void Archive::finish_turn(const std::vector<SegKv>& layers, int64_t pos, void* s
             read += io.remap(c, i * layer_bytes, pages, current, ids, 0);
             std::copy(ids.begin(), ids.end(), current.begin());
         }
+        sync_pruned(*this, c, pages, &current, 0, st);
         ++i;
     }
     pending = false;

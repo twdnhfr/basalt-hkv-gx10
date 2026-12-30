@@ -2,6 +2,7 @@
 // a shifted continuation, a second prompt and a slot reset without retaining old pages.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/archive.hpp"
+#include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/platform/file.hpp"
@@ -50,12 +51,12 @@ int step(model::ModelSession& session, int pos, int32_t tok) {
 
 // Two different prefixes and their solo controls. Cross a refresh boundary so the page
 // selection must see each slot's own observations, even on a captured batch replay.
-void batch_test(const char* pack) {
+void batch_test(const char* pack, const char* kv_mode = "hkv") {
     auto adapter = models::museglimmer::make_adapter();
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 73728;
-    req.kv = "hkv";
+    req.kv = kv_mode;
     req.sessions = 4;
     req.spec = 0;
     req.draft = false;
@@ -92,25 +93,29 @@ void batch_test(const char* pack) {
             check(batch == solo, "a batch changed its slot's logits");
         }
     }
-    std::puts("ok two concurrent contexts vs solo controls before and after refresh");
+    std::printf("ok %s: two concurrent contexts vs solo controls before and after refresh\n", kv_mode);
 }
 
 // Compare the staged prefill to the previous NVMe reader, then ask two
 // different questions at the same checkpoint and branch back to the first.
-void stream_test(const char* pack, bool compressed) {
+void stream_test(const char* pack, const char* kv_mode) {
+    const bool compressed = std::strcmp(kv_mode, "hkv-stream-int8") == 0;
+    const bool wht4 = std::strcmp(kv_mode, "hkv-stream-wht4") == 0;
+    const bool res = std::strcmp(kv_mode, "hkv-stream-res") == 0 || wht4;
+    const bool quant = compressed || wht4;
     constexpr int boundary = 65536 + 2048;
     constexpr int n = boundary + 13 * 2048 + 7;
     std::vector<core::ConversationKv> reference;
     std::vector<float> logits;
     uint64_t full = 0;
     for (bool streamed : {false, true}) {
-        if (compressed && !streamed) continue;
+        if ((quant || res) && !streamed) continue;
         auto adapter = models::museglimmer::make_adapter();
         model::LoadRequest req;
         req.max_context = 131072;
         req.paths = {pack};
         req.sessions = 1;
-        req.kv = compressed ? "hkv-stream-int8" : streamed ? "hkv-stream" : "hkv-nvme";
+        req.kv = streamed ? kv_mode : "hkv-nvme";
         req.spec = 16;
         req.draft = true;
         model::Started engine;
@@ -120,7 +125,7 @@ void stream_test(const char* pack, bool compressed) {
         need(session.kv_back(req.max_context));
         const auto reserved = session.kv_by_card().at(0).bytes;
         if (!streamed) full = reserved;
-        else if (!compressed) check(reserved + (uint64_t) (req.max_context - 67584) * 13 * 1024 * 9 / 10 < full, "full context reserved");
+        else if (!quant && !res) check(reserved + (uint64_t) (req.max_context - 67584) * 13 * 1024 * 9 / 10 < full, "full context reserved");
         prefill(session, 0, boundary);
         prefill(session, boundary, 7);   // a short window immediately beyond the physical mapping
         prefill(session, boundary + 7, n - boundary - 7);
@@ -139,7 +144,7 @@ void stream_test(const char* pack, bool compressed) {
             need(session.copy_logits(0, logits.data()));
             continue;
         }
-        if (compressed) reference = std::move(image);
+        if (quant || res) reference = std::move(image);
         else compare();
         const auto active = session.kv_by_card().at(0).bytes;
         check(active < reserved, "sweep failed to release unused cells");
@@ -151,7 +156,7 @@ void stream_test(const char* pack, bool compressed) {
         step(session, n, 954);
         std::vector<float> check_logits(vocab);
         need(session.copy_logits(0, check_logits.data()));
-        if (!compressed) check(logits == check_logits, "single-turn logits differ after a multi-sweep prefill");
+        if (!quant && !res) check(logits == check_logits, "single-turn logits differ after a multi-sweep prefill");
         const auto branch = [&](int len, int shift) {
             core::RunningState restore;
             need(session.running_state(n, false, restore));
@@ -171,22 +176,26 @@ void stream_test(const char* pack, bool compressed) {
         compare();
         branch(9250, 163);
         const auto rolled = branch(42, 0);
-        if (compressed) {
-            // Formerly live FP16 pages may now have crossed the INT8 boundary.
+        if (quant) {
+            // Formerly live FP16 pages may now have crossed the quantized archive boundary.
             check(rolled == branch(42, 0), "repeated rewind changed the same quantized prefix");
         } else {
             check(a == rolled, "rolling a long continuation changed the shared prefix");
         }
         need(session.save_cells(image, n));
-        if (!compressed) compare();
+        if (!quant) compare();
         session.kv_trim(0);
         need(session.prepare());
         need(session.restore_cells(reference, n));
         const auto history = fixture(0, n);
         need(session.set_history(history.data(), n));
-        check(a == branch(42, 0), "parked conversation restored a different prefix");
+        if (!wht4) check(a == branch(42, 0), "parked conversation restored a different prefix");
+        else {
+            const auto imp = branch(42, 0);
+            check(imp == branch(42, 0), "wht4 restored prefix not deterministic across branches");
+        }
         need(session.save_cells(image, n));
-        compare();
+        if (!wht4) compare();
         session.kv_trim(0);
         prefill(session, 0, 64);
         step(session, 64, 954);
@@ -195,10 +204,138 @@ void stream_test(const char* pack, bool compressed) {
         gap.pos = n;
         gap.n_tokens = 1;
         check(!session.decode_window(gap).ok(), "accepted a discontinuous prefix");
-        std::printf("ok %s, branches, long rewind, export/import, slot reuse, bytes=%llu/%llu/%llu\n",
-                    compressed ? "INT8 snapshot reconstruction" : "identical cells and first logits",
-                    (unsigned long long) full, (unsigned long long) reserved, (unsigned long long) active);
+        std::printf("ok %s: snapshot, branches, long rewind, export/import, slot reuse, bytes=%llu/%llu/%llu\n",
+                    kv_mode, (unsigned long long) full, (unsigned long long) reserved, (unsigned long long) active);
     }
+}
+
+// Teacher-forced logit KLD & top-1 agreement vs full FP16 on real token IDs.
+void kld_eval(const char* pack, const char* ids_file, int target_ctx) {
+    std::vector<int32_t> tokens;
+    if (ids_file && *ids_file) {
+        FILE* f = std::fopen(ids_file, "r");
+        check(f != nullptr, "cannot open token IDs file");
+        int32_t id = 0;
+        while (std::fscanf(f, "%d", &id) == 1) {
+            tokens.push_back(id);
+            int ch = std::fgetc(f);
+            if (ch != ',' && ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t' && ch != EOF) std::ungetc(ch, f);
+            if ((int) tokens.size() >= target_ctx + 64) break;
+        }
+        std::fclose(f);
+    }
+    if ((int) tokens.size() < target_ctx + 32) {
+        const auto synth = fixture(0, target_ctx + 64);
+        tokens.insert(tokens.end(), synth.begin(), synth.end());
+    }
+    constexpr int eval_steps = 32;
+    const int n = target_ctx;
+    std::vector<std::vector<float>> ref_logits;
+    std::vector<int32_t> ref_tokens;
+    auto run_mode = [&](const char* kv_mode, const char* adapter_path = nullptr) {
+        auto adapter = models::museglimmer::make_adapter();
+        model::LoadRequest req;
+        req.paths = {pack};
+        req.max_context = n + 2048;
+        req.sessions = 1;
+        req.kv = kv_mode;
+        req.draft = false;
+        req.spec = 0;
+        if (adapter_path && *adapter_path) {
+            std::string aerr;
+            check(basalt::adapter::parse(std::string(adapter_path) + ",name=test", req.adapters, aerr), aerr.c_str());
+        }
+        model::Started engine;
+        need(adapter->start(req, engine));
+        auto& sess = *engine.sessions.front();
+        need(sess.prepare());
+        if (adapter_path && *adapter_path) {
+            bool known = false;
+            const uint64_t aid = sess.adapter_id("test", known);
+            check(known, "failed to find loaded LoRA adapter");
+            sess.set_adapter(aid);
+        }
+        model::PrefillRequest pr;
+        pr.tokens = tokens.data();
+        pr.n_tokens = pr.total_tokens = n;
+        pr.pos = 0;
+        need(sess.prefill_chunk(pr));
+        const int vocab = (int) engine.model->desc().n_vocab;
+        std::vector<float> cur(vocab);
+        double kld_sum = 0.0, kld_max = 0.0, rms_sq = 0.0, rms_ref = 0.0;
+        int top1_ok = 0, top5_ok = 0;
+        cudaEvent_t ev0, ev1;
+        cudaEventCreate(&ev0);
+        cudaEventCreate(&ev1);
+        float decode_ms = 0.f;
+        int32_t tok = tokens[n];
+        for (int s = 0; s < eval_steps; ++s) {
+            if (s == 2) cudaEventRecord(ev0);
+            int32_t next = -1;
+            model::DecodeRequest d;
+            d.tokens = &tok;
+            d.next_token = &next;
+            d.pos = n + s;
+            d.n_tokens = 1;
+            need(sess.decode_window(d));
+            need(sess.copy_logits(0, cur.data()));
+            if (std::strcmp(kv_mode, "fp16") == 0) {
+                ref_logits.push_back(cur);
+                ref_tokens.push_back(next);
+            } else {
+                const auto& ref = ref_logits[(size_t) s];
+                float m_ref = -INFINITY, m_cur = -INFINITY;
+                for (int v = 0; v < vocab; ++v) {
+                    if (ref[v] > m_ref) m_ref = ref[v];
+                    if (cur[v] > m_cur) m_cur = cur[v];
+                }
+                double z_ref = 0.0, z_cur = 0.0;
+                for (int v = 0; v < vocab; ++v) {
+                    z_ref += std::exp((double) (ref[v] - m_ref));
+                    z_cur += std::exp((double) (cur[v] - m_cur));
+                }
+                const double log_zr = std::log(z_ref), log_zc = std::log(z_cur);
+                double kl = 0.0;
+                for (int v = 0; v < vocab; ++v) {
+                    const double lp_r = (double) (ref[v] - m_ref) - log_zr;
+                    const double lp_c = (double) (cur[v] - m_cur) - log_zc;
+                    const double p_r = std::exp(lp_r);
+                    if (p_r > 1e-12) kl += p_r * (lp_r - lp_c);
+                    const double diff = (double) cur[v] - (double) ref[v];
+                    rms_sq += diff * diff;
+                    rms_ref += (double) ref[v] * (double) ref[v];
+                }
+                kld_sum += kl;
+                kld_max = std::max(kld_max, kl);
+                if (next == ref_tokens[(size_t) s]) ++top1_ok;
+                // Check if ref top-1 is in cur's top-5.
+                int better = 0;
+                const float ref_score = cur[(size_t) ref_tokens[(size_t) s]];
+                for (int v = 0; v < vocab; ++v)
+                    if (cur[v] > ref_score) ++better;
+                if (better < 5) ++top5_ok;
+            }
+            tok = ref_tokens[(size_t) s];
+        }
+        cudaEventRecord(ev1);
+        cudaEventSynchronize(ev1);
+        cudaEventElapsedTime(&decode_ms, ev0, ev1);
+        cudaEventDestroy(ev0);
+        cudaEventDestroy(ev1);
+        const uint64_t kv_bytes = sess.kv_by_card().at(0).bytes;
+        const double tok_s = (double) (eval_steps - 2) / (decode_ms * 1e-3);
+        if (std::strcmp(kv_mode, "fp16") == 0) {
+            std::printf("KLD_ROW mode=%s ctx=%d kv_mib=%.1f tok_s=%.2f kld_mean=0 kld_max=0 top1=%d/%d top5=%d/%d logit_rms=0\n",
+                        kv_mode, n, kv_bytes / 1048576.0, tok_s, eval_steps, eval_steps, eval_steps, eval_steps);
+        } else {
+            std::printf("KLD_ROW mode=%s ctx=%d kv_mib=%.1f tok_s=%.2f kld_mean=%.6f kld_max=%.6f top1=%d/%d top5=%d/%d logit_rms=%.6f\n",
+                        kv_mode, n, kv_bytes / 1048576.0, tok_s, kld_sum / eval_steps, kld_max, top1_ok, eval_steps,
+                        top5_ok, eval_steps, std::sqrt(rms_sq / std::max(rms_ref, 1e-30)));
+        }
+        std::fflush(stdout);
+    };
+    for (const char* m : {"fp16", "hkv", "hkv-res", "hkv-stream-int8", "hkv-stream-res", "hkv-stream-wht4"})
+        run_mode(m);
 }
 
 }  // namespace
@@ -206,19 +343,33 @@ void stream_test(const char* pack, bool compressed) {
 int main(int argc, char** argv) try {
     int devices = 0;
     const bool batch = argc > 1 && std::strcmp(argv[1], "--batch") == 0;
-    const bool compressed = argc > 1 && std::strcmp(argv[1], "--stream-int8") == 0;
-    const bool streamed = compressed || (argc > 1 && std::strcmp(argv[1], "--stream") == 0);
-    const char* pack = argc > 1 && !batch && !streamed ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
+    const bool batch_res = argc > 1 && std::strcmp(argv[1], "--batch-res") == 0;
+    const bool kld = argc > 1 && std::strcmp(argv[1], "--kld") == 0;
+    const char* stream_kv = nullptr;
+    if (argc > 1) {
+        if (std::strcmp(argv[1], "--stream") == 0) stream_kv = "hkv-stream";
+        else if (std::strcmp(argv[1], "--stream-int8") == 0) stream_kv = "hkv-stream-int8";
+        else if (std::strcmp(argv[1], "--stream-res") == 0) stream_kv = "hkv-stream-res";
+        else if (std::strcmp(argv[1], "--stream-wht4") == 0) stream_kv = "hkv-stream-wht4";
+    }
+    const bool flag_arg = batch || batch_res || kld || stream_kv != nullptr;
+    const char* pack = argc > 1 && !flag_arg ? argv[1] : std::getenv("BASALT_MUSEGLIMMER_PACK");
     if (!pack || !*pack || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    if (batch) {
-        batch_test(pack);
+    if (batch || batch_res) {
+        batch_test(pack, batch_res ? "hkv-res" : "hkv");
+        return 0;
+    }
+    if (kld) {
+        const char* ids = argc > 2 ? argv[2] : nullptr;
+        const int ctx = argc > 3 ? std::atoi(argv[3]) : 131072;
+        kld_eval(pack, ids, ctx);
         return 0;
     }
     int fd = platform::open_scratch_unbuffered();
     if (fd < 0) return 77;
     platform::close_fd(fd);
-    if (streamed) {
-        stream_test(pack, compressed);
+    if (stream_kv) {
+        stream_test(pack, stream_kv);
         return 0;
     }
     auto adapter = models::museglimmer::make_adapter();

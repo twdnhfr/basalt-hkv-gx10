@@ -204,6 +204,8 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     const float* part = a.scratch + at * hd;
     const float* ml = a.scratch + part_ml(rows, sh.n_head) + 2 * at;
     const float gt = a.gate[(size_t) r * a.ld_gate + (size_t) head * hd + d];
+    const float rz = a.res_log_z ? a.res_log_z[(size_t) r * sh.n_head + head] : -INFINITY;
+    const bool has_res = a.res_v != nullptr && isfinite(rz);
     float pv[kMaxChunks];
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c) pv[c] = c < sp.chunks ? part[(size_t) c * hd + d] : 0.f;
@@ -221,11 +223,14 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     M = wmax[0];
 #pragma unroll
     for (int w = 1; w < kHeadDim / 32; ++w) M = fmaxf(M, wmax[w]);
+    if (has_res) M = fmaxf(M, rz);
     if (d < kMaxChunks && d < sp.chunks) wt[d] = expf(m - M);
     __syncthreads();
+    const float rwt = has_res ? expf(rz - M) : 0.f;
     if (d == 0) {
         float L = 0.f;
         for (int c = 0; c < sp.chunks; ++c) L += ls[c] * wt[c];
+        if (has_res) L += rwt;
         inv_l = 1.0f / L;
     }
     __syncthreads();
@@ -233,6 +238,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
 #pragma unroll
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
+    if (has_res) A += a.res_v[((size_t) r * sh.n_head + head) * hd + d] * rwt;
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
     if (a.stq_suh) {
         const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));

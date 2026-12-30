@@ -133,10 +133,12 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
     if (indexed_kv(kv) && context >= kHkvArchiveMin) {
         const uint64_t layer = core::cuda_malloc_bytes(kHkvProbeFloats * sizeof(float))
-            + core::cuda_malloc_bytes(hkv_box_bytes(context, g.n_kv, g.hd))
-            + (kv == KvType::Hkv ? core::cuda_malloc_bytes((kHkvKeep + 1) * sizeof(int32_t)) : 0);
+            + core::cuda_malloc_bytes(hkv_index_bytes(kv, context, g.n_kv, g.hd))
+            + (ram_indexed_kv(kv) ? core::cuda_malloc_bytes((kHkvKeep + 1) * sizeof(int32_t)) : 0);
         const uint64_t scores = core::cuda_malloc_bytes(kHkvProbeSamples * (context / kHkvPage) * kMaxHeads * sizeof(float));
         sum += (uint64_t) std::max(sessions, 1) * (scores + std::count(g.swa.begin(), g.swa.end(), false) * layer);
+        if (residual_kv(kv))
+            sum += (uint64_t) (sessions > 1 ? 2 : 1) * core::cuda_malloc_bytes(hkv_residual_floats(kRows, g.n_head, g.hd) * sizeof(float));
         if (disk_kv(kv)) sum += core::cuda_malloc_bytes((std::max(rows, window_rows(sessions)) + kRows * kTreeSlots) * sizeof(int32_t));
     }
     int32_t* pick = nullptr;
@@ -181,6 +183,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
                alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split());
+    if (residual_kv(m.kv_type()) && m.context() >= kHkvArchiveMin)
+        res_scr = (float*) a(hkv_residual_floats(kRows, m.geo().n_head, m.geo().hd) * sizeof(float));
     if (disk_kv(m.kv_type()) && m.context() >= kHkvArchiveMin)
         compact_io = (int32_t*) a((size_t) (R + kRows * kTreeSlots) * sizeof(int32_t));
     if (alias && m.kv_host_vmm()) {
@@ -248,6 +252,9 @@ bool Session::init(std::string& err) {
     archive_.ram = indexed && !disk;
     archive_.streaming = indexed && streamed_kv(m_.kv_type());
     archive_.compressed = indexed && m_.kv_type() == KvType::HkvStreamI8;
+    archive_.residual = indexed && residual_kv(m_.kv_type());
+    archive_.wht4 = indexed && wht4_kv(m_.kv_type());
+    archive_.max_pages = indexed ? (int) (m_.context() / kHkvPage) : 0;
     if (indexed) archive_.scores = (float*) alloc(kHkvProbeSamples * (m_.context() / kHkvPage) * kMaxHeads * sizeof(float), ok);
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
@@ -319,8 +326,9 @@ bool Session::init(std::string& err) {
                 c.v = full_at[full_next++];
                 c.cs = c.vcs = full_cs ? full_cs : (m_.layer_host_vmm(l) ? cb : dev_cs);
                 if (indexed) {
-                    c.boxes = alloc(hkv_box_bytes(c.cap, g_.n_kv, g_.hd), ok);
+                    c.boxes = alloc(hkv_index_bytes(m_.kv_type(), c.cap, g_.n_kv, g_.hd), ok);
                     c.probes = (float*) alloc(kHkvProbeFloats * sizeof(float), ok);
+                    if (archive_.residual && ok) hkv_moment_init(c.boxes, archive_.max_pages, archive_.wht4, stream_);
                     if (archive_.ram) {
                         c.view = (int32_t*) alloc((kHkvKeep + 1) * sizeof(int32_t), ok);
                         if (ok && cudaMemset(c.view, 0, sizeof(int32_t)) != cudaSuccess) ok = false;
@@ -365,6 +373,7 @@ bool Session::init(std::string& err) {
     if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
         cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
         ok = false;
+    if (ok && archive_.residual && cudaStreamSynchronize(stream_) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";
