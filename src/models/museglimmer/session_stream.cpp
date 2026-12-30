@@ -37,22 +37,30 @@ void Session::sweep_window(const int32_t* tokens, int rows, int64_t pos, int l0,
     bk::PdlScope pdl(true, true);
     if (!l0) {
         stage(tokens, rows, pos, nullptr);
-        const auto& em = m_.embedding();
-        embed_rows(em.w, em.scale, em.rows, x.io, rows, g_.n_embd, g_.rms_eps, x.x, stream_);
+        if (adapted_ && m_.adapters()->touches(embed_place(g_))) {
+            const adapter::Bank& bank = *m_.adapters();
+            embed_tokens(m_, x.io, rows, x.tmp, stream_, false);
+            bk::adapter::embed_window(x.io, g_.n_vocab, {bank.slots(embed_place(g_), m_.device()), x.tmp, g_.n_embd, g_.n_embd}, rows,
+                                      {x.io + 2 * x.R, 1, bank.stride()}, stream_);
+            bk::rms_norm_rows(x.tmp, m_.ones(), x.x, rows, g_.n_embd, g_.rms_eps, stream_);
+        } else {
+            embed_tokens(m_, x.io, rows, x.x, stream_);
+        }
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, g_.n_embd, rows, x.act, nullptr, stream_);
     }
-    layers(x, l0, l1, rows, full_keys_of(pos + rows - 1), stream_, false, &dense);
+    layers(x, l0, l1, rows, stream_, false, 0, nullptr, nullptr, nullptr, nullptr, true, &dense);
     if (l1 == g_.n_layers) draft_commit(x.draft.dacc, rows, pos, stream_);
 }
 
 model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, int end) {
     const int64_t limit = r.pos + end;
+    const int grid = prompt_grid(m_.flags().prompt_cache_every);
     const int tile = sweep_rows(limit);
     const int stride = g_.n_embd;
     const int reserved = std::min(tile, end - start);
     // Earlier draft features would be overwritten before the first decode. Keep
     // just the complete chunks covering the end of the drafter's context ring.
-    const int64_t tap_from = ds_ ? std::max<int64_t>(r.pos + start, (limit - ds_->cells) / kChunk * kChunk) : limit;
+    const int64_t tap_from = ds_ ? std::max<int64_t>(r.pos + start, (limit - ds_->cells) / grid * grid) : limit;
     const int64_t tap_rows = std::min<int64_t>(reserved, limit - tap_from);
     const uint64_t baseline = sweep_bytes(limit, reserved, stride, tap_rows);
     const uint64_t before_read = archive_.read, before_write = archive_.written;
@@ -80,7 +88,7 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
         std::vector<int64_t> stops;
         for (int64_t stop = limit; stop > r.pos + start;) {
             stops.push_back(stop);
-            stop = sweep_begin(r.pos + start, stop, stride, tap_from, bytes);
+            stop = sweep_begin(r.pos + start, stop, stride, tap_from, bytes, grid);
             if (stop == stops.back()) throw std::runtime_error("insufficient layer workspace");
         }
         auto views = caches_;
@@ -91,11 +99,11 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
             const int n = (int) (stop - pos);
             float* x = reinterpret_cast<float*>(scratch.bytes + stop * kHkvCellBytes);
             float* taps = stop > tap_from ? x + (int64_t) n * stride : nullptr;
-            const int last = std::min(n, (int) ((stop - 1) % kChunk) + 1);
+            const int last = std::min(n, (int) ((stop - 1) % grid) + 1);
             // The decode path updates the first probe and leaves the rest
             // of the preceding prompt chunk's observations in place.
             if (n > last) observed = std::min(n - last, kHkvProbeRows);
-            observed = last > kRows ? std::min(last, kHkvProbeRows) : std::max(observed, 1);
+            observed = ((stop - 1) % grid) >= kRows ? std::min(last, kHkvProbeRows) : std::max(observed, 1);
             const int samples = stop == limit ? observed : 0;
             hist_.insert(hist_.end(), r.tokens + start, r.tokens + start + n);
             int begin = 0;
@@ -103,8 +111,8 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
                 views[(size_t) layer] = dense;
                 for (int i = 0; i < n;) {
                     if (r.stop && r.stop()) throw Cancelled{};
-                    const int rows = std::min(n - i, kChunk - (int) ((pos + i) % kChunk));
-                    if (rows <= kRows) {
+                    const int rows = std::min(n - i, grid - (int) ((pos + i) % grid));
+                    if ((pos + i + rows - 1) % grid < kRows) {
                         sweep_window(r.tokens + start + i, rows, pos + i, begin, layer + 1, dense);
                         i += rows;
                         continue;
@@ -113,7 +121,7 @@ model::Result Session::sweep_prompt(const model::PrefillRequest& r, int& start, 
                     const bool need_taps = pos + i >= tap_from;
                     float* acc = need_taps ? taps + (pos + i - std::max(pos, tap_from)) * stride : nullptr;
                     sh_->prompt.sweep_part(r.tokens + start + i, rows, pos + i, begin, layer + 1, x + offset,
-                                            acc, need_taps ? ds_.get() : nullptr, views, stream_);
+                                            acc, need_taps ? ds_.get() : nullptr, views, stream_, adapter_);
                     i += rows;
                 }
                 begin = layer + 1;
